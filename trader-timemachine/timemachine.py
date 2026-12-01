@@ -50,6 +50,15 @@ that breaks even at the plan's target R: 1 / (1 + R), so 50 % at 1R and 33 % at
 Below it: a note when more than 40 % of the replays hit neither (the price at
 --until decides those), and the average R when its sign goes against the lean.
 
+Market: US by default. "market": "IN" in trader/config.json (or --market IN)
+uses NSE bars and IST. An NSE session is about 75 five-minute bars (9:15 to
+15:30), but F&O stocks stop continuous trading at 15:15 for the closing
+auction, so Yahoo never has all 75 of them. A replay therefore ends at the
+flat-by time (--until, else the plan's flat_by, else 15:10), and a past
+session is "full" when it has every bar from 9:15 to that time (71 bars to
+15:10, 72 to 15:15). Stops and targets in the history replay are rounded to
+the NSE tick. Odds and R are before intraday charges.
+
 5-minute bars only: Yahoo keeps 60 days of 5-min bars but only about 7 days of
 1-min bars, too few sessions for a fair pool. The run refuses with a plain
 message when there are fewer than 20 full sessions or the entry bar is not in
@@ -66,6 +75,7 @@ Times are New York (ET) wall-clock; --now "2026-10-19 10:15" pins the clock.
 import argparse
 import datetime
 import gzip
+import importlib.util
 import json
 import math
 import os
@@ -96,6 +106,8 @@ STRONG = 0.15
 MANY_NEITHER = 0.40
 EPOCH = datetime.datetime(1970, 1, 1)
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+TZ, ZONE = "ET", "New York"
+TICKS = None         # config "tick_sizes" (IN)
 NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET, from https://www.nyse.com/markets/hours-calendars (read 2026-10-13)
     "2026-11-27": "day after Thanksgiving",
     "2026-12-24": "Christmas Eve",
@@ -106,6 +118,123 @@ EARLY_MIN = 13 * 60
 
 class TMError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- market: US (default) or IN (NSE)
+
+MARKET = "US"
+NSE = None      # trader-alerts/nse.py, loaded only for IN
+_US = {}        # the US values use_market("IN") replaced
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise TMError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    code = str(code or "US").strip().upper()
+    if code not in ("US", "IN"):
+        raise TMError("market is US or IN, not %r" % code)
+    return code
+
+
+def _load_nse():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "trader-alerts", "nse.py")
+    if not os.path.exists(path):
+        raise TMError("market IN needs the trader-alerts folder next to this one (no %s)" % os.path.normpath(path))
+    spec = importlib.util.spec_from_file_location("trader_nse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def use_market(code):
+    """Point the clock, calendar and symbol rules at NSE for "IN"; put the US ones back otherwise."""
+    global MARKET, NSE
+    g = globals()
+    g.update(_US)
+    _US.clear()
+    MARKET, NSE = "US", None
+    if code != "IN":
+        return
+    mod = _load_nse()
+    try:
+        cal = mod.load_calendar()
+    except mod.NseError as e:
+        raise TMError(str(e))
+    new = _market_overrides(mod, cal)
+    _US.update({k: g[k] for k in new})
+    g.update(new)
+    MARKET, NSE = "IN", mod
+
+
+def _market_overrides(nse, cal):
+    minutes = {k: cal[k].hour * 60 + cal[k].minute for k in ("open", "close")}
+
+    def symbol_(text):
+        sym = nse.normalize(text)
+        if not nse.valid(sym):
+            raise TMError("the plan needs an NSE symbol like RELIANCE.NS or M&M.NS, got %r" % text)
+        return sym
+
+    def snap_(x, price, symbol, how):
+        tick = nse.tick_size(price, symbol, TICKS)
+        return float({"down": nse.floor_tick, "up": nse.ceil_tick, "near": nse.round_tick}[how](round(x, 4), tick))
+
+    return {"to_eastern": nse.to_local, "eastern_to_utc": nse.to_utc, "NYSE_EARLY_CLOSE": {},
+            "OPEN_MIN": minutes["open"], "CLOSE_MIN": minutes["close"],
+            "SESSION_BARS": (minutes["close"] - minutes["open"]) // 5, "TZ": "IST", "ZONE": "IST",
+            "yahoo_symbol": nse.normalize, "symbol_of": symbol_, "snap": snap_, "TICKS": None}
+
+
+def set_in_window(until, plan_path, config):
+    """IN: make the session end at the flat-by time, so past sessions that stop for the
+    closing auction still count. --until, else the plan's flat_by, else config, else 15:10."""
+    global CLOSE_MIN, SESSION_BARS, TICKS
+
+    def read(path):
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                return doc if isinstance(doc, dict) else {}
+            except ValueError as e:
+                raise TMError("%s is not valid JSON: %s" % (path, e))
+        return {}
+
+    cfg = read(config)
+    text = until or read(plan_path).get("flat_by") or cfg.get("flat_by") or NSE.DEFAULTS["flat_by"]
+    end = parse_clock(text, "--until" if until else "flat_by")
+    if (end - OPEN_MIN) % 5 or not OPEN_MIN + 30 <= end <= CLOSE_MIN:
+        raise TMError("the replay must end on the 5-minute grid between %s and %s, not %s"
+                      % (clock12(OPEN_MIN + 30), clock12(CLOSE_MIN), text))
+    CLOSE_MIN = end
+    SESSION_BARS = (end - OPEN_MIN) // 5
+    TICKS = cfg.get("tick_sizes")
+
+
+def yahoo_symbol(sym):
+    return sym.upper().replace(".", "-")
+
+
+def symbol_of(text):
+    sym = str(text or "").strip().upper()
+    if not re.match(r"^[A-Z][A-Z0-9.\-]{0,9}$", sym):
+        raise TMError("the plan needs a ticker symbol, got %r" % text)
+    return sym
+
+
+def snap(x, price, symbol, how):
+    """US prices are whole cents: away from the entry for a stop, nearest for a target."""
+    if how == "near":
+        return round(x, 2)
+    c = round(x * 100, 4)
+    return (math.floor(c) if how == "down" else math.ceil(c)) / 100.0
 
 
 # ---------------------------------------------------------------- time (copied from trader-alerts)
@@ -187,7 +316,7 @@ def clock24(minutes):
 
 def chart_url(sym, host="query2"):
     return "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=60d&interval=5m" % (
-        host, urllib.parse.quote(sym.upper().replace(".", "-")))
+        host, urllib.parse.quote(yahoo_symbol(sym), safe=".-"))
 
 
 def _sleep(seconds):
@@ -426,10 +555,9 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
 
 # ---------------------------------------------------------------- stop rules and the history replay
 
-def cents_away(x, long):
-    """Round a stop to the cent, away from the entry: down for a buy, up for a sell."""
-    c = round(x * 100, 4)
-    return (math.floor(c) if long else math.ceil(c)) / 100.0
+def cents_away(x, long, price=None, symbol=None):
+    """Round a stop to the cent (IN: to the tick), away from the entry: down for a buy, up for a sell."""
+    return snap(x, x if price is None else price, symbol, "down" if long else "up")
 
 
 def opening_range(D, n):
@@ -441,11 +569,11 @@ def opening_range(D, n):
 def rule_stop(rule, oh, ol, entry, long):
     r = rule["stop_rule"]
     if r == "or_mid":
-        return cents_away((oh + ol) / 2, long)
+        return cents_away((oh + ol) / 2, long, entry, rule.get("symbol"))
     if r in ("or_low", "or_high"):
-        return cents_away(ol if long else oh, long)
+        return cents_away(ol if long else oh, long, entry, rule.get("symbol"))
     frac = rule["stop_pct"] / 100.0
-    return cents_away(entry * (1 - frac) if long else entry * (1 + frac), long)
+    return cents_away(entry * (1 - frac) if long else entry * (1 + frac), long, entry, rule.get("symbol"))
 
 
 def history_replay(sessions, rule, last, side="buy"):
@@ -465,7 +593,7 @@ def history_replay(sessions, rule, last, side="buy"):
         risk = (e - s) if long else (s - e)
         if risk <= 0:
             continue
-        t = round(e + rule["target_r"] * risk, 2) if long else round(e - rule["target_r"] * risk, 2)
+        t = snap(e + rule["target_r"] * risk if long else e - rule["target_r"] * risk, e, rule.get("symbol"), "near")
         oc = None
         for b in D[kk + 1:last + 1]:
             if (b["l"] <= s) if long else (b["h"] >= s):
@@ -530,9 +658,7 @@ def load_plan(a, now_utc):
 
 def normalize_plan(raw, src="flags"):
     """A plan dict (trader/plan.json shape) -> the checked plan the time machine runs."""
-    sym = str(raw.get("symbol") or "").strip().upper()
-    if not re.match(r"^[A-Z][A-Z0-9.\-]{0,9}$", sym):
-        raise TMError("the plan needs a ticker symbol, got %r" % raw.get("symbol"))
+    sym = symbol_of(raw.get("symbol"))
     side = str(raw.get("side") or "buy").lower()
     if side not in ("buy", "sell"):
         raise TMError("side must be buy or sell, got %r" % raw.get("side"))
@@ -569,8 +695,8 @@ def normalize_plan(raw, src="flags"):
     if k is None:
         raise TMError("the plan needs entry_time (the entry bar's close, e.g. 10:15 AM) or entry_bar")
     if not 0 <= k <= SESSION_BARS - 2:
-        raise TMError("the entry must close between 9:35 AM and 3:55 PM to leave bars to replay "
-                      "(got %s)" % clock12(OPEN_MIN + 5 * (k + 1)))
+        raise TMError("the entry must close between %s and %s to leave bars to replay (got %s)"
+                      % (clock12(OPEN_MIN + 5), clock12(CLOSE_MIN - 5), clock12(OPEN_MIN + 5 * (k + 1))))
     orng = raw.get("opening_range") or {}
     or_min = orng.get("minutes", 15) if isinstance(orng, dict) else 15
     try:
@@ -608,9 +734,9 @@ def resolve_rule(plan, entry_day):
         rule["stop_rule"] = "pct"
         if all(i in entry_day for i in range(n)):
             oh, ol = opening_range(entry_day, n)
-            if abs(cents_away((oh + ol) / 2, long) - plan["stop"]) < 0.005:
+            if abs(cents_away((oh + ol) / 2, long, plan["entry"], plan["symbol"]) - plan["stop"]) < 0.005:
                 rule["stop_rule"] = "or_mid"
-            elif abs(cents_away(ol if long else oh, long) - plan["stop"]) < 0.005:
+            elif abs(cents_away(ol if long else oh, long, plan["entry"], plan["symbol"]) - plan["stop"]) < 0.005:
                 rule["stop_rule"] = far
     elif rule["stop_rule"] in ("or_low", "or_high") and rule["stop_rule"] != far:
         rule["stop_rule"] = "pct"
@@ -686,7 +812,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     result = chart_result(text, sym)
     meta, bars, dropped = parse_bars(result, now_utc)
     msym = str(meta.get("symbol") or "").upper()
-    if msym and msym != sym.replace(".", "-"):
+    if msym and msym != yahoo_symbol(sym):
         raise TMError("the data is for %s but the plan is for %s" % (msym, sym))
     gran = meta.get("dataGranularity")
     if gran and gran != "5m":
@@ -718,14 +844,19 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
                     % (plan["entry"], eb["l"], eb["h"]))
     sessions, short = full_sessions(days, plan["date"])
     if len(sessions) < MIN_SESSIONS:
-        raise TMError("only %d full session(s) of %s before %s in the data; the time machine needs at least %d"
-                      % (len(sessions), sym, plan["date"], MIN_SESSIONS))
+        hint = ""
+        if MARKET == "IN" and end_min > 15 * 60 + 15:
+            hint = ". F&O stocks have no continuous bars after 15:15 (closing auction): end by 15:10 or 15:15"
+        raise TMError("only %d full session(s) of %s before %s in the data; the time machine needs at least %d%s"
+                      % (len(sessions), sym, plan["date"], MIN_SESSIONS, hint))
     pool = build_pool(sessions)
     mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window, plan["side"])
     mc = dict(mc, until=clock24(until_min), pool_sessions=len(sessions), pool_from=sessions[0][0],
               pool_to=sessions[-1][0],
               band_times=[clock24(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
     rule = resolve_rule(plan, entry_day)
+    if rule and MARKET == "IN":
+        rule["symbol"] = sym
     plan_out = {kk: v for kk, v in plan.items() if v is not None}
     if rule:
         plan_out["stop_rule"] = rule["stop_rule"]
@@ -735,12 +866,14 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
                    "note": "skipped: the history replay knows the opening-range breakout (orb) only, "
                            "this plan's setup is %r" % plan["setup"]}
     last_bar = bars[-1]
+    if MARKET == "IN":
+        warn.append("the odds and R are before intraday charges, and a circuit limit can stop a stop from filling")
     return {
         "created_by": "trader-timemachine",
         "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": source,
         "data": {"symbol": msym or sym, "interval": "5m", "range": "60d",
-                 "last_bar": "%s %s ET" % (last_bar["date"], last_bar["start"]),
+                 "last_bar": "%s %s %s" % (last_bar["date"], last_bar["start"], TZ),
                  "dropped": dropped, "short_sessions_left_out": short},
         "plan": plan_out,
         "mc": mc,
@@ -869,6 +1002,8 @@ def _write(path, doc):
 
 def compute(a):
     now = parse_now(a.now)
+    if MARKET == "IN":
+        set_in_window(a.until, None if a.symbol else a.plan, a.config)
     plan = load_plan(a, now)
     if a.offline:
         text, source = read_offline(a.offline, plan["symbol"]), "offline"
@@ -917,7 +1052,7 @@ def main(argv=None):
         p.add_argument("--plan", default="trader/plan.json", help="the plan from trader-exit")
         p.add_argument("--symbol", help="or give the plan as flags: ticker")
         p.add_argument("--side", default="buy", choices=["buy", "sell"])
-        p.add_argument("--date", help="the plan's day, YYYY-MM-DD (default today, New York)")
+        p.add_argument("--date", help="the plan's day, YYYY-MM-DD (default today, exchange time)")
         p.add_argument("--entry", type=float)
         p.add_argument("--stop", type=float)
         p.add_argument("--target", type=float)
@@ -928,9 +1063,11 @@ def main(argv=None):
         p.add_argument("--replays", type=int, default=10000)
         p.add_argument("--seed", type=int, default=19)
         p.add_argument("--window", type=int, default=2, help="draw from the same time of day +- this many bars")
-        p.add_argument("--until", help="end each replay at this time (default 16:00, the close)")
+        p.add_argument("--until", help="end each replay at this time (default 16:00, the close; IN: the flat-by time)")
         p.add_argument("--offline", metavar="FILE", help="a saved Yahoo chart JSON (.json or .json.gz), no network")
-        p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ISO with Z)')
+        p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" exchange time, or ISO with Z)')
+        p.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
+        p.add_argument("--config", default="trader/config.json")
 
     p = sub.add_parser("run", help="replay the plan: 10,000 simulated sessions plus the history")
     common(p)
@@ -946,6 +1083,7 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
+        use_market(market_of(a.market, a.config))
         return {"run": cmd_run, "chart": cmd_chart}[a.cmd](a)
     except TMError as e:
         print("timemachine.py: %s" % e, file=sys.stderr)
