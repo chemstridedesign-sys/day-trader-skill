@@ -31,6 +31,11 @@ are for the plan's day only). An above / below alert rings ONCE and then stays
 quiet until you reset it, unless the rule has "rearm": true (it re-arms when
 the price crosses back). A pct_move alert rings at most once per day.
 
+Market: US by default. "market": "IN" in trader/config.json (or --market IN)
+is NSE: IST, the 9:15 to 15:30 session and the calendar in nse-calendar.json
+beside this file, symbols like RELIANCE.NS, rupees, and flat by 15:10. There
+is no Stooq source for NSE.
+
 Quotes (free, delayed, unofficial; for alerts only, never for timing an order):
   yahoo   https://query2.finance.yahoo.com/v8/finance/chart/TSLA (falls back to
           query1 on a 429 or a 5xx; one retry with a pause on a 429; one
@@ -48,6 +53,7 @@ import argparse
 import csv
 import datetime
 import gzip
+import importlib.util
 import io
 import json
 import os
@@ -55,6 +61,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
@@ -100,6 +107,92 @@ class AlertError(Exception):
     pass
 
 
+# ---------------------------------------------------------------- market: US (default) or IN (NSE)
+
+MARKET = "US"
+NSE = None      # trader-alerts/nse.py, loaded only for IN
+_US = {}        # the US values use_market("IN") replaced
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise AlertError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    code = str(code or "US").strip().upper()
+    if code not in ("US", "IN"):
+        raise AlertError("market is US or IN, not %r" % code)
+    return code
+
+
+def _load_nse():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "trader-alerts", "nse.py")
+    if not os.path.exists(path):
+        raise AlertError("market IN needs the trader-alerts folder next to this one (no %s)" % os.path.normpath(path))
+    spec = importlib.util.spec_from_file_location("trader_nse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def use_market(code):
+    """Point the clock, calendar and symbol rules at NSE for "IN"; put the US ones back otherwise."""
+    global MARKET, NSE
+    g = globals()
+    g.update(_US)
+    _US.clear()
+    MARKET, NSE = "US", None
+    if code != "IN":
+        return
+    mod = _load_nse()
+    try:
+        cal = mod.load_calendar()
+    except mod.NseError as e:
+        raise AlertError(str(e))
+    new = _market_overrides(mod, cal)
+    _US.update({k: g[k] for k in new})
+    g.update(new)
+    MARKET, NSE = "IN", mod
+
+
+TZ, ZONE, EXCHANGE = "ET", "New York", "NYSE"
+CURRENCY = "$"
+FLAT_BY = "15:55"
+
+
+def C(text):
+    """A message template with this market's currency sign."""
+    return text if CURRENCY == "$" else text.replace("$", CURRENCY)
+
+
+def _market_overrides(nse, cal):
+    def symbol_(text):
+        sym = nse.normalize(text)
+        if not nse.valid(sym):
+            raise AlertError("%r is not an NSE symbol (use RELIANCE.NS, TCS.NS, M&M.NS)" % text)
+        return sym
+
+    return {"to_eastern": nse.to_local, "eastern_to_utc": nse.to_utc,
+            "trading_day": lambda d: nse.trading_day(d, cal), "session": lambda d: nse.session(d, cal),
+            "OPEN": cal["open"], "CLOSE": cal["close"], "NYSE_EARLY_CLOSE": {},
+            "CALENDAR_YEARS": cal["confirmed_years"], "TZ": "IST", "ZONE": "IST", "EXCHANGE": "NSE",
+            "CURRENCY": "Rs ", "FLAT_BY": nse.DEFAULTS["flat_by"], "symbol_of": symbol_,
+            "yahoo_symbol": lambda s: urllib.parse.quote(nse.normalize(s), safe=".-")}
+
+
+def yahoo_symbol(sym):
+    return sym.upper().replace(".", "-")
+
+
+def symbol_of(text):
+    return str(text).upper()
+
+
 # ---------------------------------------------------------------- time
 
 def _nth_sunday(year, month, n):
@@ -139,7 +232,7 @@ def parse_now(text):
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise AlertError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
+        raise AlertError("--now wants a time like \"2026-10-19 10:15\" (%s) or ...Z (UTC)" % ZONE)
     if dt.tzinfo is None:
         return eastern_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
@@ -185,7 +278,7 @@ def market_status(now_utc):
     nd = d if (s and local.time() < s[0]) else d + datetime.timedelta(days=1)
     for _ in range(15):
         if session(nd):
-            st["next_open"] = "%s 09:30" % nd.isoformat()
+            st["next_open"] = "%s %s" % (nd.isoformat(), OPEN.strftime("%H:%M"))
             break
         nd += datetime.timedelta(days=1)
     return st
@@ -198,7 +291,7 @@ def stooq_url(sym):
 
 
 def yahoo_url(sym, host=YAHOO_HOSTS[0]):
-    return "https://%s/v8/finance/chart/%s?range=1d&interval=1d" % (host, sym.upper().replace(".", "-"))
+    return "https://%s/v8/finance/chart/%s?range=1d&interval=1d" % (host, yahoo_symbol(sym))
 
 
 def parse_stooq(text, sym):
@@ -312,9 +405,11 @@ def _offline_text(folder, source, sym):
 
 def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE):
     """{SYM: quote} and [errors]. One request per ticker, with a pause between."""
+    if MARKET == "IN" and source != "yahoo":
+        raise AlertError("there is no %s source for NSE: use --source yahoo" % source)
     quotes, errors = {}, []
     for i, sym in enumerate(symbols):
-        sym = sym.upper()
+        sym = symbol_of(sym)
         try:
             if offline:
                 text = _offline_text(offline, source, sym)
@@ -441,8 +536,8 @@ def evaluate(rules, quotes, status, state, now_utc):
         typ = {"stop": "below", "target": "above"}.get(r["type"], r["type"])
         if typ == "opening_bell":
             if status["open"] and not _rang_today(rung.get(rid), today):
-                rings.append({"id": rid, "symbol": "", "message": "Opening bell: the NYSE is open (%s New York)%s."
-                              % (status["now_new_york"], (", early close at 1:00 p.m. today, "
+                rings.append({"id": rid, "symbol": "", "message": "Opening bell: the %s is open (%s %s)%s."
+                              % (EXCHANGE, status["now_new_york"], ZONE, (", early close at 1:00 p.m. today, "
                                                           + status["early_close"]) if status.get("early_close") else "")})
                 rung[rid] = stamp
             continue
@@ -450,8 +545,8 @@ def evaluate(rules, quotes, status, state, now_utc):
             at = ring_time(r, status)
             if status.get("opens") and local.time() >= at and not _rang_today(rung.get(rid), today):
                 label = r.get("label") or "time alert"
-                msg = "%s%s: it is %s New York (set for %s)" % (label[:1].upper(), label[1:],
-                                                                 local.strftime("%H:%M"), at.strftime("%H:%M"))
+                msg = "%s%s: it is %s %s (set for %s)" % (label[:1].upper(), label[1:],
+                                                          local.strftime("%H:%M"), ZONE, at.strftime("%H:%M"))
                 msg += (", the market closes at %s." % status["closes"]) if status["open"] else \
                     ", the market has closed."
                 sym = str(r.get("symbol") or "").upper()
@@ -471,7 +566,7 @@ def evaluate(rules, quotes, status, state, now_utc):
             if hit and rid not in rung:
                 word = "at or above" if typ == "above" else "at or below"
                 label = {"stop": "stop", "target": "target"}.get(r["type"], "alert level")
-                rings.append({"id": rid, "symbol": sym, "message": "%s %s $%.2f: %s your %s $%s%s."
+                rings.append({"id": rid, "symbol": sym, "message": C("%s %s $%.2f: %s your %s $%s%s.")
                               % (sym, "is" if status["open"] else "last", p, word, label, _n(r["price"]),
                                  (" (" + r["note"] + ")") if r.get("note") else "")})
                 rung[rid] = stamp
@@ -485,7 +580,7 @@ def evaluate(rules, quotes, status, state, now_utc):
             want = r.get("direction")
             hit = abs(move) >= r["pct"] and (not want or (want == "up") == (move > 0))
             if hit and not _rang_today(rung.get(rid), today):
-                rings.append({"id": rid, "symbol": sym, "message": "%s moved %+.2f%% to $%.2f (from $%.2f)."
+                rings.append({"id": rid, "symbol": sym, "message": C("%s moved %+.2f%% to $%.2f (from $%.2f).")
                               % (sym, move, p, float(ref))})
                 rung[rid] = stamp
     state["last_check"] = stamp
@@ -501,7 +596,7 @@ def rules_from_plan(plan, cfg_flat_by=None):
     """trader/plan.json -> a stop alert, a target alert and a flat-by-close time alert, for the plan's day."""
     if not isinstance(plan, dict) or not plan.get("symbol"):
         raise AlertError("the plan has no symbol (run trader-exit first)")
-    sym = str(plan["symbol"]).upper()
+    sym = symbol_of(plan["symbol"])
     out = []
     for key, typ, word in (("stop", "stop", "plan stop"), ("target", "target", "plan target")):
         v = plan.get(key)
@@ -510,7 +605,7 @@ def rules_from_plan(plan, cfg_flat_by=None):
         label = plan.get("%s_label" % key)
         out.append({"id": "%s-plan-%s" % (sym.lower(), key), "symbol": sym, "type": typ, "price": float(v),
                     "note": word + (": " + label if label else "")})
-    flat = plan.get("flat_by") or cfg_flat_by or "15:55"
+    flat = plan.get("flat_by") or cfg_flat_by or FLAT_BY
     if _hhmm(flat) is None:
         raise AlertError("the plan's flat_by %r is not a time like 15:55" % flat)
     out.append({"id": "%s-flat-by" % sym.lower(), "symbol": sym, "type": "time", "at": flat,
@@ -547,20 +642,21 @@ def cmd_clock(a):
     if a.json:
         print(json.dumps(st, indent=2))
     else:
-        print("New York %s (%s): NYSE %s, %s." % (st["now_new_york"], st["weekday"],
-                                                  "OPEN" if st["open"] else "closed", st["reason"]))
+        print("%s %s (%s): %s %s, %s." % (ZONE, st["now_new_york"], st["weekday"], EXCHANGE,
+                                          "OPEN" if st["open"] else "closed", st["reason"]))
         if st.get("opens"):
             print("Today's session: %s to %s%s." % (st["opens"], st["closes"],
                                                     (" (early close: %s)" % st["early_close"]) if st.get("early_close") else ""))
         if not st["open"] and st.get("next_open"):
-            print("Next open: %s New York." % st["next_open"])
+            print("Next open: %s %s." % (st["next_open"], ZONE))
         if not st["calendar_known"]:
-            print("Holiday list covers %s only: check nyse.com for this date." % " and ".join(map(str, CALENDAR_YEARS)))
+            print("Holiday list covers %s only: check %s.com for this date." % (
+                " and ".join(map(str, CALENDAR_YEARS)), "nseindia" if MARKET == "IN" else "nyse"))
     return 0 if st["open"] else 1
 
 
 def cmd_quote(a):
-    syms = _dedupe([s.upper() for s in a.symbols] + (holdings(a) if a.holdings else []))
+    syms = _dedupe([symbol_of(s) for s in a.symbols] + ([symbol_of(s) for s in holdings(a)] if a.holdings else []))
     if not syms:
         raise AlertError("which tickers? alerts.py quote TSLA KO, or --holdings")
     now = parse_now(a.now)
@@ -575,8 +671,8 @@ def cmd_quote(a):
             if q:
                 chg = ""
                 if q.get("prev_close"):
-                    chg = " (%+.2f%% vs prev close $%.2f)" % (100.0 * (q["price"] / q["prev_close"] - 1), q["prev_close"])
-                print("%-6s $%.2f%s  %s  [%s]" % (s, q["price"], chg, q.get("time", ""), q["source"]))
+                    chg = C(" (%+.2f%% vs prev close $%.2f)") % (100.0 * (q["price"] / q["prev_close"] - 1), q["prev_close"])
+                print(C("%-6s $%.2f%s  %s  [%s]") % (s, q["price"], chg, q.get("time", ""), q["source"]))
         for e in errors:
             print("error: " + e)
         if a.write and quotes:
@@ -605,17 +701,21 @@ def cmd_check(a):
         print(json.dumps({"market": status, "rings": rings, "errors": errors,
                           "quotes": {s: q["price"] for s, q in quotes.items()}}, indent=2))
     else:
-        print("NYSE %s (%s New York, %s)." % ("OPEN" if status["open"] else "closed", status["now_new_york"],
-                                              status["reason"]))
+        print("%s %s (%s %s, %s)." % (EXCHANGE, "OPEN" if status["open"] else "closed", status["now_new_york"],
+                                      ZONE, status["reason"]))
         for r in rings:
             print("ALERT " + r["message"])
         if not rings:
             print("Nothing hit. %d rule(s) watched today%s." % (
-                len(watched), (", " + ", ".join("%s $%.2f" % (s, quotes[s]["price"]) for s in syms if s in quotes))
+                len(watched), (", " + ", ".join(C("%s $%.2f") % (s, quotes[s]["price"]) for s in syms if s in quotes))
                 if quotes else ""))
         for e in errors:
             print("error: " + e)
-        if rings:
+        if rings and MARKET == "IN":
+            print("An alert is information, not an order. The stop and the target are separate orders: if one "
+                  "filled, cancel the other at once, then record the fill (ticket.py fill). To close a position "
+                  "yourself: ticket.py flatten, then trader-risk and your yes.")
+        elif rings:
             print("An alert is information, not an order. A bracket's stop-loss and take-profit already sit at "
                   "the broker: check get_open_position and record any fill (ticket.py fill). To close a "
                   "position yourself: ticket.py flatten, then trader-risk and your yes.")
@@ -642,7 +742,8 @@ def cmd_add(a):
         for r in new:
             print("Added %s: %s" % (r["id"], json.dumps(r)))
         print("Run alerts.py check every few minutes while the trade is open (a scheduled task or /loop). "
-              "Free quotes are delayed; the broker's bracket orders are what actually stop you out.")
+              "Free quotes are delayed; the %s what actually stops you out."
+              % ("stop order at your broker is" if MARKET == "IN" else "broker's bracket orders are"))
         return 0
     if a.opening_bell:
         rule = {"id": a.id or "opening-bell", "type": "opening_bell"}
@@ -652,13 +753,13 @@ def cmd_add(a):
         rule = {"id": a.id or ("time-%s" % a.at.replace(":", "")), "type": "time", "at": a.at,
                 "label": a.label or "time alert"}
         if a.symbol:
-            rule["symbol"] = a.symbol.upper()
+            rule["symbol"] = symbol_of(a.symbol)
         if a.before_close:
             rule["before_close"] = True
     else:
         if not a.symbol:
             raise AlertError("--symbol is required (or --from-plan, --at, --opening-bell)")
-        sym = a.symbol.upper()
+        sym = symbol_of(a.symbol)
         if a.above is not None:
             rule = {"type": "above", "price": a.above}
         elif a.below is not None:
@@ -771,11 +872,16 @@ def main(argv=None):
     p = sub.add_parser("reset", help="re-arm a rule that rang")
     p.add_argument("id")
     p.add_argument("--state", default="trader/state/alerts.json")
+    for p in sub.choices.values():
+        p.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
+        if not any("--config" in x.option_strings for x in p._actions):
+            p.add_argument("--config", default="trader/config.json")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
+        use_market(market_of(a.market, a.config))
         return {"clock": cmd_clock, "quote": cmd_quote, "check": cmd_check, "add": cmd_add,
                 "list": cmd_list, "reset": cmd_reset}[a.cmd](a)
     except AlertError as e:

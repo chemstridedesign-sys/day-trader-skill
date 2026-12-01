@@ -36,18 +36,28 @@ How the quarters are built:
 company_tickers.json, companyfacts-CIK##########.json,
 submissions-CIK##########.json and <accession>/index.json from DIR.
 
+Market: US by default. "market": "IN" in trader/config.json (or --market IN)
+reads NSE companies. SEC does not cover India and there is no free official
+feed of filed figures here, so the quarters come from Yahoo Finance's
+fundamentals series (unofficial, in rupees, shown in crore, with gaps; no
+User-Agent needed), next to links to the company's own results announcements
+on NSE. Check the numbers against the announcement before repeating them.
+Offline names: yahoo-<NAME>.json and nse-<NAME>.json (NAME without .NS).
+
 Numbers only: this tool never says whether a stock is a buy.
 """
 
 import argparse
 import datetime as _dt
 import gzip
+import importlib.util
 import json
 import os
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -74,6 +84,227 @@ FLOWS = ("revenue", "cost_of_revenue", "gross_profit", "operating_income", "net_
 
 class FactsError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- market: US (default) or IN (NSE)
+
+MARKET = "US"
+NSE = None      # trader-alerts/nse.py, loaded only for IN
+_US = {}        # the US values use_market("IN") replaced
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise FactsError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    code = str(code or "US").strip().upper()
+    if code not in ("US", "IN"):
+        raise FactsError("market is US or IN, not %r" % code)
+    return code
+
+
+def _load_nse():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "trader-alerts", "nse.py")
+    if not os.path.exists(path):
+        raise FactsError("market IN needs the trader-alerts folder next to this one (no %s)" % os.path.normpath(path))
+    spec = importlib.util.spec_from_file_location("trader_nse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def use_market(code):
+    """Point the clock, calendar and symbol rules at NSE for "IN"; put the US ones back otherwise."""
+    global MARKET, NSE
+    g = globals()
+    g.update(_US)
+    _US.clear()
+    MARKET, NSE = "US", None
+    if code != "IN":
+        return
+    mod = _load_nse()
+    try:
+        cal = mod.load_calendar()
+    except mod.NseError as e:
+        raise FactsError(str(e))
+    new = _market_overrides(mod, cal)
+    _US.update({k: g[k] for k in new})
+    g.update(new)
+    MARKET, NSE = "IN", mod
+
+
+def _market_overrides(nse, cal):
+    return {}
+
+
+YF_URL = ("https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/%s"
+          "?type=%s&period1=%d&period2=%d")
+YF_FIELDS = (("revenue", "quarterlyTotalRevenue"), ("gross_profit", "quarterlyGrossProfit"),
+             ("operating_income", "quarterlyOperatingIncome"), ("net_income", "quarterlyNetIncome"),
+             ("eps_diluted", "quarterlyDilutedEPS"))
+NSE_ANN = ("https://www.nseindia.com/api/corporate-announcements?index=equities&symbol=%s"
+           "&from_date=%s&to_date=%s")
+BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/126.0 Safari/537.36")
+RESULTS = re.compile(r"financial result|outcome of board meeting|investor presentation|press release", re.I)
+IN_NOTE = ("Yahoo Finance's figures are unofficial, can have missing quarters and can differ from the filing "
+           "(standalone against consolidated, restatements). Read the results announcement before relying on them.")
+
+
+def in_json(offline, name, url, pause=1.0):
+    if offline:
+        path = os.path.join(offline, name)
+        if not os.path.isfile(path):
+            raise FactsError("offline: no file %s" % path)
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    time.sleep(pause)
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER, "Accept": "application/json",
+                                               "Referer": "https://www.nseindia.com/"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise FactsError("HTTP %s for %s" % (exc.code, url.split("?")[0]))
+    except (urllib.error.URLError, OSError) as exc:
+        raise FactsError("could not reach %s: %s" % (url.split("/")[2], getattr(exc, "reason", exc)))
+    except ValueError:
+        raise FactsError("%s did not send JSON (a block page?)" % url.split("/")[2])
+
+
+def yahoo_quarters(doc, quarters=6):
+    """Yahoo fundamentals JSON -> rows, newest first, with margins and growth on a year earlier."""
+    try:
+        results = doc["timeseries"]["result"] or []
+    except (KeyError, TypeError):
+        raise FactsError("Yahoo's fundamentals answer is not the shape this tool knows")
+    fields = {v: k for k, v in YF_FIELDS}
+    by_end = {}
+    for series_ in results:
+        kind = ((series_.get("meta") or {}).get("type") or [""])[0]
+        for point in series_.get(kind) or []:
+            if kind in fields and point and point.get("asOfDate"):
+                raw = (point.get("reportedValue") or {}).get("raw")
+                by_end.setdefault(point["asOfDate"], {})[fields[kind]] = raw
+    rows = []
+    for end in sorted(by_end, reverse=True):
+        row = dict({k: None for k, _ in YF_FIELDS}, end=end)
+        row.update(by_end[end])
+        year_ago = next((v for d, v in by_end.items() if abs((_date(end) - _date(d)).days - 365) <= 10), {})
+        for key in ("revenue", "net_income", "eps_diluted"):
+            row[key + "_yoy"] = pct(row[key], year_ago.get(key))
+        for key, part in (("gross_margin", "gross_profit"), ("operating_margin", "operating_income"),
+                          ("net_margin", "net_income")):
+            row[key] = margin(row[part], row["revenue"])
+        rows.append(row)
+    if not rows:
+        raise FactsError("Yahoo has no quarterly figures for this symbol")
+    return rows[:quarters]
+
+
+def results_announcements(rows, limit=5):
+    if not isinstance(rows, list):
+        rows = (rows or {}).get("data") or []
+    out = []
+    for r in rows:
+        text = "%s %s" % (r.get("desc") or "", r.get("attchmntText") or "")
+        link = str(r.get("attchmntFile") or "")
+        if RESULTS.search(text) and link.startswith(("https://", "http://")):
+            out.append({"date": str(r.get("an_dt") or ""), "subject": str(r.get("desc") or ""), "url": link})
+    return out[:limit]
+
+
+def _crore(x):
+    return "" if x is None else "{:,.0f}".format(x / 1e7)
+
+
+def render_in(sym, rows, announcements, notes):
+    def p(x):
+        return "" if x is None else "%.1f%%" % x
+
+    out = ["%s, quarters ending (Rs crore; Yahoo Finance, unofficial)" % sym,
+           "  %-10s %12s %8s %8s %8s %12s %8s %8s %8s" % ("quarter", "revenue", "yoy", "gross", "oper", "net income",
+                                                          "net", "EPS Rs", "EPS yoy")]
+    for r in rows:
+        out.append("  %-10s %12s %8s %8s %8s %12s %8s %8s %8s" % (
+            r["end"], _crore(r["revenue"]), p(r["revenue_yoy"]), p(r["gross_margin"]), p(r["operating_margin"]),
+            _crore(r["net_income"]), p(r["net_margin"]),
+            "" if r["eps_diluted"] is None else "%.2f" % r["eps_diluted"], p(r["eps_diluted_yoy"])))
+    if announcements:
+        out.append("Results announcements on NSE:")
+        for a in announcements:
+            out.append("  %s  %s  %s" % (a["date"], a["subject"], a["url"]))
+    for n in notes:
+        out.append("NOTE: " + n)
+    out.append(IN_NOTE)
+    return "\n".join(out) + "\n"
+
+
+def run_in(args):
+    if args.cik:
+        raise FactsError("--cik is an SEC number: not used for IN")
+    today = NSE.to_local(_dt.datetime.now(_dt.timezone.utc)).date()
+    results, rows_out, failed = [], [], 0
+    now_ts = int(time.time())
+    for text in args.tickers:
+        sym = NSE.normalize(text)
+        base = NSE.base(sym)
+        notes, announcements = [], []
+        try:
+            if not NSE.valid(sym):
+                raise FactsError("not an NSE symbol")
+            url = YF_URL % (NSE.yahoo(sym), ",".join(v for _, v in YF_FIELDS), now_ts - 900 * 86400, now_ts)
+            rows = yahoo_quarters(in_json(args.offline, "yahoo-%s.json" % base, url), args.quarters)
+        except FactsError as exc:
+            print("facts: %s: %s" % (sym, exc), file=sys.stderr)
+            failed += 1
+            continue
+        if not args.no_filings:
+            url = NSE_ANN % (urllib.parse.quote(base, safe=""),
+                             (today - _dt.timedelta(days=150)).strftime("%d-%m-%Y"), today.strftime("%d-%m-%Y"))
+            try:
+                announcements = results_announcements(in_json(args.offline, "nse-%s.json" % base, url))
+            except FactsError as exc:
+                notes.append("no NSE announcements: %s" % exc)
+        results.append({"ticker": sym, "market": "IN", "source": "Yahoo Finance fundamentals (unofficial)",
+                        "quarters": rows, "announcements": announcements, "notes": notes + [IN_NOTE]})
+        cur = rows[0]
+        rows_out.append({"ticker": sym, "period_end": cur["end"], "currency": "INR",
+                         "revenue_growth_yoy": cur["revenue_yoy"], "eps_growth_yoy": cur["eps_diluted_yoy"],
+                         "net_income_growth_yoy": cur["net_income_yoy"], "gross_margin": cur["gross_margin"],
+                         "operating_margin": cur["operating_margin"], "net_margin": cur["net_margin"],
+                         "source": "Yahoo Finance fundamentals (unofficial)"})
+        if not args.json:
+            sys.stdout.write(render_in(sym, rows, announcements, notes) + "\n")
+    if args.json:
+        print(json.dumps(results, indent=2))
+    if args.metrics and rows_out:
+        write_metrics(args.metrics, rows_out, args.json)
+    return 0 if results and not failed else (1 if results else 2)
+
+
+def write_metrics(path, rows, quiet):
+    existing = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            existing = {r["ticker"]: r for r in json.load(fh).get("companies", [])}
+    for r in rows:
+        existing[r["ticker"]] = r
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"as_of": _dt.date.today().isoformat(),
+                   "companies": sorted(existing.values(), key=lambda r: r["ticker"])}, fh, indent=2)
+        fh.write("\n")
+    if not quiet:
+        print("wrote %s (%d companies)" % (path, len(existing)))
 
 
 def user_agent(cli=None, config="trader/config.json"):
@@ -478,9 +709,17 @@ def main(argv=None):
     ap.add_argument("--config", default="trader/config.json")
     ap.add_argument("--offline", metavar="DIR")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
     args = ap.parse_args(argv)
     if not args.tickers and not args.cik:
         ap.print_help()
+        return 2
+    try:
+        use_market(market_of(args.market, args.config))
+        if MARKET == "IN":
+            return run_in(args)
+    except FactsError as exc:
+        print("facts: %s" % exc, file=sys.stderr)
         return 2
     ua = user_agent(args.user_agent, args.config)
     if not ua and not args.offline:
@@ -525,22 +764,7 @@ def main(argv=None):
     if args.json:
         print(json.dumps(results, indent=2))
     if args.metrics and rows:
-        existing = {}
-        if os.path.isfile(args.metrics):
-            with open(args.metrics, encoding="utf-8") as fh:
-                existing = {r["ticker"]: r for r in json.load(fh).get("companies", [])}
-        for r in rows:
-            existing[r["ticker"]] = r
-        folder = os.path.dirname(args.metrics)
-        if folder:
-            os.makedirs(folder, exist_ok=True)
-        with open(args.metrics, "w", encoding="utf-8") as fh:
-            json.dump({"as_of": _dt.date.today().isoformat(),
-                       "companies": sorted(existing.values(), key=lambda r: r["ticker"])},
-                      fh, indent=2)
-            fh.write("\n")
-        if not args.json:
-            print("wrote %s (%d companies)" % (args.metrics, len(existing)))
+        write_metrics(args.metrics, rows, args.json)
     return 0 if results and not failed else (1 if results else 2)
 
 

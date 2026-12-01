@@ -26,6 +26,10 @@ What a PTR is, and is not:
   - This covers the House. Senate PTRs are on efdsearch.senate.gov behind an
     agreement you must accept yourself; see SKILL.md for the manual route.
 
+Not available for IN: with "market": "IN" in trader/config.json (or --market
+IN) every command says so and exits 0 without touching the network. India has
+no equivalent of these filings.
+
 State: `new` remembers which DocIDs it has shown in trader/state/pelosi.json,
 so each PTR alerts once. Offline: --offline FILE reads a saved <YEAR>FD.zip
 (or the .xml inside it) instead of the network. The tests use it.
@@ -452,6 +456,9 @@ def _parser():
     p.add_argument("--tickers", nargs="*")
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--json", action="store_true")
+    for p in sub.choices.values():
+        p.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
+        p.add_argument("--config", default="trader/config.json")
     return ap
 
 
@@ -473,12 +480,35 @@ def _fetch_and_read(doc_id, year, pdf_dir, filed=None):
     return path, report
 
 
+NOT_FOR_IN = ("trader-pelosi is not available for IN: it reads trade reports filed by members of the US House, "
+              "and India has no equivalent public filing by legislators. Nothing was fetched.")
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise PtrError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    return str(code or "US").strip().upper()
+
+
 def main(argv=None):
     args = _parser().parse_args(argv)
     if not args.cmd:
         _parser().print_help()
         return 2
     try:
+        if market_of(args.market, args.config) == "IN":
+            if getattr(args, "json", False):
+                print(json.dumps({"market": "IN", "available": False, "reason": NOT_FOR_IN}, indent=2))
+            else:
+                print(NOT_FOR_IN)
+            return 0
         return _run(args)
     except (PtrError, OSError) as exc:
         print("ptr: %s" % exc, file=sys.stderr)

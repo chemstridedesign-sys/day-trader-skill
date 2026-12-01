@@ -34,6 +34,18 @@ what you have seen (30 days), so an item shows once. Offline: --offline DIR
 reads yahoo-<TICKER>.xml, chart-<TICKER>.json, sec-<FORM>-<CIK>.xml and
 company_tickers.json from DIR. The tests use it.
 
+Market: US by default. "market": "IN" in trader/config.json (or --market IN)
+watches NSE stocks, with no SEC:
+  - Google News RSS search on the company name (from trader/universe.txt,
+    else the symbol): https://news.google.com/rss/search?q=...&hl=en-IN&gl=IN
+    (Yahoo's headline feed returned nothing for .NS symbols on 2026-12-01.)
+  - NSE corporate announcements for the symbol:
+    https://www.nseindia.com/api/corporate-announcements?index=equities&symbol=X
+    This is the website's own data feed, not a published API: NSE can change or
+    block it. One request per ticker, at least a second apart; --no-sec skips it.
+  BSE announcements are not read. Times print in IST. Offline names:
+  google-<NAME>.xml and nse-<NAME>.json (NAME without .NS).
+
 Headlines are leads, not facts: open the story before acting, and treat
 nothing here as advice.
 """
@@ -43,12 +55,14 @@ import datetime as _dt
 import email.utils
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -90,6 +104,160 @@ KEYWORDS = [
 
 class NewsError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- market: US (default) or IN (NSE)
+
+MARKET = "US"
+NSE = None      # trader-alerts/nse.py, loaded only for IN
+_US = {}        # the US values use_market("IN") replaced
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise NewsError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    code = str(code or "US").strip().upper()
+    if code not in ("US", "IN"):
+        raise NewsError("market is US or IN, not %r" % code)
+    return code
+
+
+def _load_nse():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "trader-alerts", "nse.py")
+    if not os.path.exists(path):
+        raise NewsError("market IN needs the trader-alerts folder next to this one (no %s)" % os.path.normpath(path))
+    spec = importlib.util.spec_from_file_location("trader_nse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def use_market(code):
+    """Point the clock, calendar and symbol rules at NSE for "IN"; put the US ones back otherwise."""
+    global MARKET, NSE
+    g = globals()
+    g.update(_US)
+    _US.clear()
+    MARKET, NSE = "US", None
+    if code != "IN":
+        return
+    mod = _load_nse()
+    try:
+        cal = mod.load_calendar()
+    except mod.NseError as e:
+        raise NewsError(str(e))
+    new = _market_overrides(mod, cal)
+    _US.update({k: g[k] for k in new})
+    g.update(new)
+    MARKET, NSE = "IN", mod
+
+
+TZ = "ET"
+GOOGLE = "https://news.google.com/rss/search?q=%s&hl=en-IN&gl=IN&ceid=IN:en"
+NSE_ANN = ("https://www.nseindia.com/api/corporate-announcements?index=equities&symbol=%s"
+           "&from_date=%s&to_date=%s")
+NSE_HEADERS = {   # NSE turns away bare script requests
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/126.0 Safari/537.36",
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements",
+}
+IN_PAUSE = 1.0     # seconds between requests to Google News and NSE
+IN_IMPORTANT = re.compile(r"financial result|outcome of board meeting|resignation|insolvency|\bdefault|suspension|"
+                          r"fraud|delisting", re.I)
+IN_KEYWORDS = [
+    ("regulatory", r"\bSEBI\b|\bRBI\b|\bNCLT\b|\bCCI\b|\bUSFDA\b|\bGST (notice|demand)\b|show cause"),
+    ("halt", r"circuit limit|upper circuit|lower circuit|\bASM\b|\bGSM\b"),
+    ("capital", r"\bbonus\b|\bsplit\b|\brights issue\b|\bQIP\b|\bblock deal\b|\bpledge"),
+]
+
+
+def _market_overrides(nse, cal):
+    return {"to_eastern": nse.to_local, "TZ": "IST", "KEYWORDS": KEYWORDS + IN_KEYWORDS,
+            "yahoo_symbol": lambda t: urllib.parse.quote(nse.normalize(t), safe=".-")}
+
+
+def company_names(path="trader/universe.txt"):
+    """{SYM.NS: company name} from the scanner's NSE universe file."""
+    out = {}
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                sym, _, name = line.strip().partition("|")
+                if sym.endswith(".NS") and name:
+                    out[sym] = name
+    return out
+
+
+def short_name(name):
+    return re.sub(r"[\s,]+(limited|ltd\.?)$", "", name or "", flags=re.I).strip()
+
+
+def web_link(url):
+    return url if str(url or "").startswith(("https://", "http://")) else ""
+
+
+def parse_google(data, ticker):
+    items = parse_rss(data, ticker)
+    for it in items:
+        it.update(source="Google News", link=web_link(it["link"]))
+    return items
+
+
+def parse_nse(data, ticker, count=10):
+    """NSE corporate announcements JSON -> items, newest first."""
+    try:
+        rows = json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+        if not isinstance(rows, list):
+            rows = rows["data"]
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        raise NewsError("NSE did not send announcements for %s (a block page?)" % ticker)
+    out = []
+    for row in rows[:count]:
+        if not isinstance(row, dict):
+            continue
+        subject, text = str(row.get("desc") or "announcement"), str(row.get("attchmntText") or "")
+        try:
+            local = _dt.datetime.strptime(str(row.get("an_dt")), "%d-%b-%Y %H:%M:%S")
+            when = NSE.to_utc(local).replace(tzinfo=_dt.timezone.utc)
+        except ValueError:
+            when = None
+        out.append({"id": "nse:%s" % (row.get("seq_id") or row.get("attchmntFile") or text), "source": "NSE",
+                    "kind": "filing", "form": "announcement", "ticker": ticker,
+                    "title": "%s: %s" % (row.get("sm_name") or ticker, subject), "summary": text, "items": [],
+                    "important": bool(IN_IMPORTANT.search(subject + " " + text)),
+                    "link": web_link(row.get("attchmntFile")), "time": when})
+    return out
+
+
+def collect_in(fetcher, watch, now, hours=48, filings=True, count=10, errors=None):
+    errors = [] if errors is None else errors
+    items = []
+    days = max(1, int(-(-hours // 24)))
+    start = NSE.to_local(now - _dt.timedelta(hours=hours)).strftime("%d-%m-%Y")
+    end = NSE.to_local(now).strftime("%d-%m-%Y")
+    for t in sorted(watch):
+        base = NSE.base(t)
+        query = urllib.parse.quote('"%s" when:%dd' % (short_name(watch[t]) or base, days))
+        try:
+            items += parse_google(fetcher.get(GOOGLE % query, "google-%s.xml" % base), t)
+        except NewsError as exc:
+            errors.append("headlines for %s: %s" % (t, exc))
+        if filings:
+            try:
+                url = NSE_ANN % (urllib.parse.quote(base, safe=""), start, end)
+                items += parse_nse(fetcher.get(url, "nse-%s.json" % base, headers=NSE_HEADERS), t, count)
+            except NewsError as exc:
+                errors.append("NSE announcements for %s: %s" % (t, exc))
+    return items
 
 
 # ---------------------------------------------------------------- time
@@ -164,7 +332,7 @@ class Fetcher(object):
         self.pause = pause
         self._last = 0.0
 
-    def get(self, url, name, sec=False):
+    def get(self, url, name, sec=False, headers=None):
         if self.offline:
             path = os.path.join(self.offline, name)
             if not os.path.isfile(path):
@@ -177,7 +345,7 @@ class Fetcher(object):
         if gap < self.pause:
             time.sleep(self.pause - gap)
         self._last = time.time()
-        headers = {"User-Agent": self.sec_ua if sec else BROWSER_UA, "Accept-Encoding": "gzip"}
+        headers = dict(headers or {"User-Agent": self.sec_ua if sec else BROWSER_UA}, **{"Accept-Encoding": "gzip"})
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -439,7 +607,7 @@ def render_moves(moves, move_pct=MOVE_PCT):
     out = []
     for m in moves:
         flag = "MOVING" if abs(m["pct"]) >= move_pct else ""
-        when = (" at %s ET" % to_eastern(m["time"]).strftime("%H:%M")) if m.get("time") else ""
+        when = (" at %s %s" % (to_eastern(m["time"]).strftime("%H:%M"), TZ)) if m.get("time") else ""
         out.append("%-6s %s %+.2f%% vs yesterday's close %s%s  %s" % (
             m["ticker"], "{:,.2f}".format(m["price"]), m["pct"], "{:,.2f}".format(m["prev_close"]),
             when, flag))
@@ -453,7 +621,7 @@ def render(items, errors, now, moves=None, move_pct=MOVE_PCT):
     if not items:
         out.append("Nothing new.")
     for it in items:
-        when = to_eastern(it["time"]).strftime("%Y-%m-%d %H:%M ET") if it["time"] else "time unknown"
+        when = to_eastern(it["time"]).strftime("%Y-%m-%d %H:%M " + TZ) if it["time"] else "time unknown"
         mark = "!" if it.get("important") else " "
         who = ",".join(it["touches"]) or it["ticker"]
         out.append("%s %s  %-11s %-13s %s" % (mark, when, who, it["source"], it["title"]))
@@ -465,7 +633,7 @@ def render(items, errors, now, moves=None, move_pct=MOVE_PCT):
     for e in errors:
         out.append("note: %s" % e)
     out.append("Checked %s. Headlines are leads, not facts; open the story before acting. "
-               "Not financial advice." % to_eastern(now).strftime("%Y-%m-%d %H:%M ET"))
+               "Not financial advice." % to_eastern(now).strftime("%Y-%m-%d %H:%M " + TZ))
     return "\n".join(out) + "\n"
 
 
@@ -497,7 +665,13 @@ def main(argv=None):
     ap.add_argument("--now", help="ISO time, for reproducible runs")
     ap.add_argument("--dry-run", action="store_true", help="do not update the state file")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
     args = ap.parse_args(argv)
+    try:
+        use_market(market_of(args.market, args.config))
+    except NewsError as exc:
+        print("news: %s" % exc, file=sys.stderr)
+        return 2
 
     if args.tickers:
         watch = {t.upper(): None for t in args.tickers}
@@ -509,18 +683,24 @@ def main(argv=None):
         print("news: no tickers. Pass --tickers, or run /trader-scanner first (it writes "
               "trader/watchlist.json).", file=sys.stderr)
         return 2
+    if MARKET == "IN":
+        names = company_names()
+        watch = {NSE.normalize(t): name or names.get(NSE.normalize(t)) for t, name in watch.items()}
     now = parse_time(args.now) if args.now else _dt.datetime.now(_dt.timezone.utc)
     state = load_json(args.state) or {}
     errors = []
-    ua = sec_user_agent(args.user_agent, args.config)
-    sec = not args.no_sec
+    ua = sec_user_agent(args.user_agent, args.config) if MARKET == "US" else None
+    sec = not args.no_sec and MARKET == "US"
     if sec and not ua and not args.offline:
         errors.append("SEC filings skipped: set sec_user_agent in trader/config.json or "
                       "SEC_USER_AGENT (\"Your Name you@example.com\") to include them")
         sec = False
-    fetcher = Fetcher(ua, offline=args.offline)
+    fetcher = Fetcher(ua, offline=args.offline, pause=IN_PAUSE if MARKET == "IN" else 0.15)
     forms = [f.strip().upper() for f in args.forms.split(",") if f.strip()]
-    items = collect(fetcher, watch, state, sec=sec, forms=forms, errors=errors)
+    if MARKET == "IN":
+        items = collect_in(fetcher, watch, now, args.hours, filings=not args.no_sec, errors=errors)
+    else:
+        items = collect(fetcher, watch, state, sec=sec, forms=forms, errors=errors)
     items = dedupe(tag(items, watch))
     shown = select(items, state, now, hours=args.hours, show_all=args.all)
     moves = [] if args.no_moves else collect_moves(fetcher, watch, errors)
