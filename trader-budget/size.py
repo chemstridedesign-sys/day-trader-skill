@@ -49,10 +49,19 @@ list of stocks by weight.
   6. whole shares  with --whole-shares or "fractional": false; needs prices
 
 Money that cannot be invested is reported as "left idle", never hidden.
+
+Market: US by default. "market": "IN" in trader/config.json (or --market IN)
+sizes in rupees on NSE symbols (whole shares; the cash-market lot is 1). The
+limits are the _inr keys (config.in.example.json); _usd keys are ignored. The
+stop rounds down and the target to the nearest tick, and intraday charges
+(brokerage, STT, exchange, SEBI, stamp, GST: config "costs") count inside the
+max loss: shares x (entry - stop) + charges <= max_loss_per_trade_inr.
+reward:risk is measured after charges.
 """
 
 import argparse
 import datetime
+import importlib.util
 import json
 import math
 import os
@@ -90,6 +99,89 @@ SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "overs
 
 class SizeError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- market: US (default) or IN (NSE)
+
+MARKET = "US"
+NSE = None      # trader-alerts/nse.py, loaded only for IN
+_US = {}        # the US values use_market("IN") replaced
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise SizeError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    code = str(code or "US").strip().upper()
+    if code not in ("US", "IN"):
+        raise SizeError("market is US or IN, not %r" % code)
+    return code
+
+
+def _load_nse():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "trader-alerts", "nse.py")
+    if not os.path.exists(path):
+        raise SizeError("market IN needs the trader-alerts folder next to this one (no %s)" % os.path.normpath(path))
+    spec = importlib.util.spec_from_file_location("trader_nse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def use_market(code):
+    """Point the clock, calendar and symbol rules at NSE for "IN"; put the US ones back otherwise."""
+    global MARKET, NSE
+    g = globals()
+    g.update(_US)
+    _US.clear()
+    MARKET, NSE = "US", None
+    if code != "IN":
+        return
+    mod = _load_nse()
+    try:
+        cal = mod.load_calendar()
+    except mod.NseError as e:
+        raise SizeError(str(e))
+    new = _market_overrides(mod, cal)
+    _US.update({k: g[k] for k in new})
+    g.update(new)
+    MARKET, NSE = "IN", mod
+
+
+TZ, ZONE = "ET", "New York"
+CURRENCY = "$"
+
+
+def _market_overrides(nse, cal):
+    return {"to_eastern": nse.to_local, "eastern_to_utc": nse.to_utc, "TZ": "IST", "ZONE": "IST", "CURRENCY": "Rs "}
+
+
+def symbol_of(text):
+    sym = str(text or "").strip().upper()
+    return NSE.normalize(sym) if sym and MARKET == "IN" else sym
+
+
+def in_prices(cfg, symbol, entry, stop, target):
+    """IN: (entry, stop, target) on the tick: the entry to the nearest, the stop down, the target to the nearest."""
+    try:
+        tick = NSE.tick_size(round_cent(entry), symbol, cfg.get("tick_sizes"))
+        return (float(NSE.round_tick(round_cent(entry), tick)), float(NSE.floor_tick(round_cent(stop), tick)),
+                float(NSE.round_tick(round_cent(target), tick)), float(tick))
+    except NSE.NseError as e:
+        raise SizeError(str(e))
+
+
+def rates_of(cfg):
+    try:
+        return NSE.cost_rates(cfg)
+    except NSE.NseError as e:
+        raise SizeError(str(e))
 
 
 # ---------------------------------------------------------------- time (New York, no tz files)
@@ -168,9 +260,13 @@ def read_json(path, what):
 
 
 def load_config(path):
+    user = read_json(path, "config") if path and os.path.exists(path) else {}
+    if MARKET == "IN":
+        c = NSE.rules(user)
+        c["blocked"] = [NSE.normalize(b) for b in c.get("blocked") or []]
+        return c
     cfg = dict(DEFAULTS)
-    if path and os.path.exists(path):
-        cfg.update(read_json(path, "config"))
+    cfg.update(user)
     return cfg
 
 
@@ -296,8 +392,8 @@ def _num(x):
 def money(x):
     x = float(x)
     if abs(x - round(x)) < 0.005:
-        return "$" + "{:,.0f}".format(round(x))
-    return "$" + "{:,.2f}".format(x)
+        return CURRENCY + "{:,.0f}".format(round(x))
+    return CURRENCY + "{:,.2f}".format(x)
 
 
 # ---------------------------------------------------------------- plan mode (the default)
@@ -313,15 +409,17 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     c.update(cfg or {})
     if not isinstance(plan, dict):
         raise SizeError("the plan is not a JSON object")
-    sym = str(plan.get("symbol") or "").strip().upper()
+    sym = symbol_of(plan.get("symbol"))
     if not sym:
         raise SizeError("the plan has no symbol (run trader-exit)")
+    if MARKET == "IN" and not NSE.valid(sym):
+        raise SizeError("%r is not an NSE symbol (use RELIANCE.NS, TCS.NS, M&M.NS)" % sym)
     side = str(plan.get("side") or "buy").strip().lower()
     if side != "buy":
         raise SizeError("this pack sizes long (buy) day trades only; the plan says %r" % side)
     if today and plan.get("date") and str(plan["date"]) != today:
-        raise SizeError("the plan is for %s and today is %s in New York: make a new plan with trader-exit"
-                        % (plan["date"], today))
+        raise SizeError("the plan is for %s and today is %s in %s: make a new plan with trader-exit"
+                        % (plan["date"], today, ZONE))
     entry_plan, stop, target = _f(plan.get("entry")), _f(plan.get("stop")), _f(plan.get("target"))
     for name, v in (("entry", entry_plan), ("stop", stop), ("target", target)):
         if v is None or v <= 0:
@@ -345,6 +443,10 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     else:
         ref, ref_from = round_cent(entry_plan), "plan"
     stop, target = round_cent(stop), round_cent(target)
+    tick = rates = None
+    if MARKET == "IN":
+        ref, stop, target, tick = in_prices(c, sym, ref, stop, target)
+        rates = rates_of(c)
     if stop >= ref:
         raise SizeError("the stop %s is not below the entry %s; a long trade needs its stop underneath"
                         % (_price(stop), _price(ref)))
@@ -366,8 +468,13 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     limits = []
     max_loss = _f(c.get("max_loss_per_trade_usd"))
     if max_loss:
-        limits.append({"name": "max loss", "usd": max_loss, "per": risk, "shares": shares_for(max_loss, risk),
-                       "how": "%s max loss / %s risk a share" % (money(max_loss), _price(risk))})
+        if MARKET == "IN":
+            by_loss = NSE.max_qty_for_loss(ref, stop, max_loss, rates)
+            how = "%s max loss, %s risk a share plus charges" % (money(max_loss), _price(risk))
+        else:
+            by_loss = shares_for(max_loss, risk)
+            how = "%s max loss / %s risk a share" % (money(max_loss), _price(risk))
+        limits.append({"name": "max loss", "usd": max_loss, "per": risk, "shares": by_loss, "how": how})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
         cap = round(budget * cap_pct / 100.0, 2)
@@ -386,33 +493,50 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         l["binds"] = l["name"] == bound[0]
     cost = round(qty * ref, 2)
     loss = round(qty * risk_c / 100.0, 2)
+    rr = reward_c / float(risk_c)
+    extra = {}
+    if MARKET == "IN":
+        # the max loss is all in; reward:risk is after charges (one share when the size is zero)
+        n = max(qty, 1)
+        loss = NSE.loss_at_stop(ref, stop, qty, rates)
+        rr = NSE.net_reward_risk(ref, stop, target, n, rates)
+        extra = {"market": "IN", "currency": "INR", "tick": tick, "gross_reward_risk": round(reward_c / float(risk_c), 2),
+                 "charges": NSE.costs(ref, stop, qty, rates)["total"] if qty else 0.0}
     refusal = None
+    min_rr = _f(c.get("min_reward_risk"))
     if qty == 0:
-        if bound[0] == "max loss":
+        if bound[0] == "max loss" and MARKET == "IN":
+            refusal = ("one share risks %s plus charges at the stop %s, more than your %s max loss per trade. "
+                       "No order. Skip this trade, or plan a closer stop with trader-exit."
+                       % (money(risk), _price(stop), money(max_loss)))
+        elif bound[0] == "max loss":
             refusal = ("one share risks %s (entry %s minus stop %s), more than your %s max loss per trade. "
                        "No order. Skip this trade, or plan a closer stop with trader-exit."
                        % (money(risk), _price(ref), _price(stop), money(max_loss)))
         else:
             refusal = ("one share of %s costs %s, more than your %s limit (%s). No order."
                        % (sym, money(ref), bound[0], limits[[l["name"] for l in limits].index(bound[0])]["how"]))
-    elif _f(c.get("min_reward_risk")) and reward_c < _f(c["min_reward_risk"]) * risk_c - EPS:
-        refusal = ("reward:risk %.2f (target %s, entry %s, stop %s) is under your minimum %s, so trader-risk "
+    elif min_rr and (rr < min_rr - EPS if MARKET == "IN" else reward_c < min_rr * risk_c - EPS):
+        refusal = ("reward:risk %.2f%s (target %s, entry %s, stop %s) is under your minimum %s, so trader-risk "
                    "would block it. No order. Skip it, or make a new plan with trader-exit."
-                   % (reward_c / float(risk_c), _price(target), _price(ref), _price(stop), _num(c["min_reward_risk"])))
+                   % (rr, " after charges" if MARKET == "IN" else "", _price(target), _price(ref), _price(stop),
+                      _num(c["min_reward_risk"])))
     elif cost < float(c.get("min_order_usd") or 0) - 0.005:
         refusal = ("%d share%s of %s is %s, under your %s minimum order. No order."
                    % (qty, "" if qty == 1 else "s", sym, money(cost), money(c["min_order_usd"])))
-    return {
+    out = {
         "symbol": sym, "side": "buy", "setup": plan.get("setup", ""), "date": plan.get("date"),
         "entry_time": plan.get("entry_time", ""), "entry_plan": round_cent(entry_plan),
         "entry": ref, "entry_from": ref_from, "stop": stop, "target": target,
-        "risk_per_share": risk, "reward_risk": round(reward_c / float(risk_c), 2),
+        "risk_per_share": risk, "reward_risk": round(rr, 2),
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
         "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
     }
+    out.update(extra)
+    return out
 
 
 def bracket_order(s):
@@ -438,6 +562,10 @@ def bracket_order(s):
                  "risk_per_share": s["risk_per_share"], "max_loss": s["max_loss"], "setup": s["setup"],
                  "entry_time": s["entry_time"], "flat_by": s["flat_by"]},
     })
+    if s.get("market") == "IN":
+        o["why"] = ("%s on %s: %d shares, bound by your %s (%s at the stop, %s of it charges)"
+                    % (setup, s["symbol"], s["qty"], s["bound_by"], money(s["max_loss"]), money(s["charges"])))
+        o["plan"].update(market="IN", charges=s["charges"], net_reward_risk=s["reward_risk"], tick=s["tick"])
     return o
 
 
@@ -453,9 +581,10 @@ def plan_report(s, order, notes=()):
         lines.append(n)
     src = {"plan": "the plan's entry", "price": "the latest price, above the plan's entry",
            "limit": "your limit price"}[s["entry_from"]]
-    lines.append("Sized at %s (%s). Risk %s a share (entry %s minus stop %s). Reward:risk %.2f."
+    lines.append("Sized at %s (%s). Risk %s a share (entry %s minus stop %s). Reward:risk %.2f%s."
                  % (_price(s["entry"]), src, _price(s["risk_per_share"]), _price(s["entry"]), _price(s["stop"]),
-                    s["reward_risk"]))
+                    s["reward_risk"], " after charges (%.2f before)" % s["gross_reward_risk"]
+                    if s.get("market") == "IN" else ""))
     lines.append("")
     lines.append("Limits (whole shares; the smallest one wins):")
     for l in s["limits"]:
@@ -466,19 +595,30 @@ def plan_report(s, order, notes=()):
         lines.append("No order: " + s["refusal"])
         lines.append("Education and tooling, not financial advice.")
         return "\n".join(lines)
-    lines.append("Size: %d shares of %s = %s at %s. Max loss at the stop: %d x %s = %s."
-                 % (s["qty"], s["symbol"], money(s["cost"]), _price(s["entry"]), s["qty"],
-                    _price(s["risk_per_share"]), money(s["max_loss"])))
+    if s.get("market") == "IN":
+        lines.append("Size: %d shares of %s = %s at %s. Max loss at the stop: %d x %s + %s charges = %s."
+                     % (s["qty"], s["symbol"], money(s["cost"]), _price(s["entry"]), s["qty"],
+                        _price(s["risk_per_share"]), money(s["charges"]), money(s["max_loss"])))
+        lines.append("Charges are an estimate from the config's rates; your contract note is what counts. "
+                     "Slippage is not included.")
+    else:
+        lines.append("Size: %d shares of %s = %s at %s. Max loss at the stop: %d x %s = %s."
+                     % (s["qty"], s["symbol"], money(s["cost"]), _price(s["entry"]), s["qty"],
+                        _price(s["risk_per_share"]), money(s["max_loss"])))
     lines.append("A stop is an order, not a promise: in a fast market it can fill below %s." % _price(s["stop"]))
     lines.append("")
-    lines.append("Proposed bracket order (place_stock_order arguments, nothing has been placed):")
+    if s.get("market") == "IN":
+        lines.append("Proposed order with its stop and target (nothing has been placed; trader-broker turns it into "
+                     "Kite order parameters):")
+    else:
+        lines.append("Proposed bracket order (place_stock_order arguments, nothing has been placed):")
     how = "limit %s" % order["limit_price"] if order["type"] == "limit" else "market"
     lines.append("  buy %s %s, %s, day, take-profit %s, stop-loss %s"
                  % (order["qty"], order["symbol"], how, order["take_profit_limit_price"],
                     order["stop_loss_stop_price"]))
     if s["flat_by"]:
-        lines.append("Flat by %s New York: anything still open then gets closed (trader-alerts rings, "
-                     "trader-broker flatten)." % s["flat_by"])
+        lines.append("Flat by %s %s: anything still open then gets closed (trader-alerts rings, "
+                     "trader-broker flatten)." % (s["flat_by"], ZONE))
     lines.append("")
     lines.append("Next: trader-risk checks it, then trader-broker asks you yes or no.")
     lines.append("Education and tooling, not financial advice.")
@@ -651,11 +791,11 @@ def size(rows, cfg, budget=None, prices=None, whole=None, cents=False, top=None)
             break
         worst = min(small, key=lambda r: (r["source_weight"], r["ticker"]))
         if whole and shares is not None and shares[worst["ticker"]] == 0 and prices.get(worst["ticker"], 0) > 0:
-            reason = ("one share costs $%s, more than its slice; it cannot be bought in whole shares"
-                      % _num(prices[worst["ticker"]]))
+            reason = ("one share costs %s%s, more than its slice; it cannot be bought in whole shares"
+                      % (CURRENCY, _num(prices[worst["ticker"]])))
         else:
-            reason = "its slice ($%s) is under your $%s minimum order" % (
-                _num(dollars[worst["ticker"]]), _num(min_order))
+            reason = "its slice (%s%s) is under your %s%s minimum order" % (
+                CURRENCY, _num(dollars[worst["ticker"]]), CURRENCY, _num(min_order))
         dropped.append({"ticker": worst["ticker"], "reason": reason})
         keep = [r for r in keep if r["ticker"] != worst["ticker"]]
         if not keep:
@@ -784,7 +924,7 @@ def run_plan(a, cfg):
             limit = _f(a.limit)
             if limit is None or limit <= 0:
                 raise SizeError("--limit wants a price, like --limit 364.00")
-    sym = str((plan or {}).get("symbol") or "").upper()
+    sym = symbol_of((plan or {}).get("symbol"))
     notes, price = [], None
     ppath = a.prices or ("trader/prices.json" if os.path.exists("trader/prices.json") else None)
     if ppath and limit is None and sym:
@@ -793,12 +933,12 @@ def run_plan(a, cfg):
         if p is not None and fresh:
             price = p
             if round_cent(p) > round_cent(_f(plan.get("entry")) or 0):
-                notes.append("%s last %s (as of %s New York) is above the plan's entry %s, so the risk "
-                             "is bigger: sized at %s." % (sym, _price(p), to_eastern(t).strftime("%H:%M"),
+                notes.append("%s last %s (as of %s %s) is above the plan's entry %s, so the risk "
+                             "is bigger: sized at %s." % (sym, _price(p), to_eastern(t).strftime("%H:%M"), ZONE,
                                                           _price(plan.get("entry")), _price(p)))
         elif p is not None:
             notes.append("%s in %s is %s: not used (older than %d minutes). Sized at the plan's entry."
-                         % (sym, ppath, ("from " + to_eastern(t).strftime("%Y-%m-%d %H:%M") + " New York")
+                         % (sym, ppath, ("from " + to_eastern(t).strftime("%Y-%m-%d %H:%M") + " " + ZONE)
                             if t else "undated", FRESH_MINUTES))
     cash = None
     if a.portfolio and os.path.exists(a.portfolio):
@@ -827,10 +967,12 @@ def run_weights(a, cfg):
         rows = parse_weights(data)
         if isinstance(data, dict):
             source = data.get("source", "")
+    if MARKET == "IN":
+        rows = [dict(r, ticker=NSE.normalize(r["ticker"])) for r in rows]
     prices = load_prices(a.prices)
     if not prices and os.path.exists("trader/prices.json") and not a.prices:
         prices = load_prices("trader/prices.json")
-    whole = True if a.whole_shares else None
+    whole = True if a.whole_shares or MARKET == "IN" else None
     result = size(rows, cfg, a.budget, prices, whole, a.cents, a.top)
     orders = orders_from(result, source)
     if a.write:
@@ -854,7 +996,8 @@ def main(argv=None):
     ap.add_argument("--prices", help="prices JSON (default trader/prices.json if it exists)")
     ap.add_argument("--portfolio", default="trader/portfolio.json",
                     help="your account; its cash caps the size if it exists")
-    ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
+    ap.add_argument("--now", help="pretend it is this exchange time, e.g. \"2026-10-19 10:15\"")
+    ap.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
     ap.add_argument("--write", nargs="?", const="trader/orders.json", metavar="PATH",
                     help="write the proposed order (default trader/orders.json)")
     ap.add_argument("--json", action="store_true", help="print JSON instead of the report")
@@ -866,6 +1009,7 @@ def main(argv=None):
     g.add_argument("--cents", action="store_true", help="size to the cent instead of whole dollars")
     a = ap.parse_args(argv)
     try:
+        use_market(market_of(a.market, a.config))
         cfg = load_config(a.config)
         if a.weights or a.targets:
             return run_weights(a, cfg)

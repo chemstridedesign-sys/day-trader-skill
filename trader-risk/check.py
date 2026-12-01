@@ -54,6 +54,13 @@ What blocks an entry (on top):
   pdt           only with "pdt_guard": true: 3 day trades already in the last
                 5 business days (a 4th would trip the old pattern-day-trader rule)
 
+Market: US by default. "market": "IN" in trader/config.json (or --market IN)
+checks NSE orders in rupees (the _inr limits): symbols like RELIANCE.NS,
+whole shares, day orders only, prices on the tick, the IST window (09:30 to
+14:45) and the NSE calendar; new entries are blocked in a year whose holiday
+list is not confirmed. The max loss and the daily loss include intraday
+charges and reward:risk is measured after them.
+
 Exit code 0 when every order passes, 1 when any order is blocked.
 The verdicts go to trader/state/risk.json with a fingerprint of each order,
 so trader-broker only shows an order as ready if THIS exact order passed today.
@@ -62,6 +69,7 @@ so trader-broker only shows an order as ready if THIS exact order passed today.
 import argparse
 import datetime
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -128,6 +136,96 @@ class RiskError(Exception):
     pass
 
 
+# ---------------------------------------------------------------- market: US (default) or IN (NSE)
+
+MARKET = "US"
+NSE = None      # trader-alerts/nse.py, loaded only for IN
+_US = {}        # the US values use_market("IN") replaced
+
+
+def market_of(cli=None, config="trader/config.json"):
+    """--market, else "market" in the config, else US."""
+    code = cli
+    if not code and config and os.path.exists(config):
+        try:
+            with open(config, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError as e:
+            raise RiskError("%s is not valid JSON: %s" % (config, e))
+        code = doc.get("market") if isinstance(doc, dict) else None
+    code = str(code or "US").strip().upper()
+    if code not in ("US", "IN"):
+        raise RiskError("market is US or IN, not %r" % code)
+    return code
+
+
+def _load_nse():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "trader-alerts", "nse.py")
+    if not os.path.exists(path):
+        raise RiskError("market IN needs the trader-alerts folder next to this one (no %s)" % os.path.normpath(path))
+    spec = importlib.util.spec_from_file_location("trader_nse", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def use_market(code):
+    """Point the clock, calendar and symbol rules at NSE for "IN"; put the US ones back otherwise."""
+    global MARKET, NSE
+    g = globals()
+    g.update(_US)
+    _US.clear()
+    MARKET, NSE = "US", None
+    if code != "IN":
+        return
+    mod = _load_nse()
+    try:
+        cal = mod.load_calendar()
+    except mod.NseError as e:
+        raise RiskError(str(e))
+    new = _market_overrides(mod, cal)
+    _US.update({k: g[k] for k in new})
+    g.update(new)
+    MARKET, NSE = "IN", mod
+
+
+TZ, ZONE = "ET", "New York"
+CURRENCY = "$"
+CAL = None
+
+
+def _market_overrides(nse, cal):
+    return {"to_eastern": nse.to_local, "eastern_to_utc": nse.to_utc,
+            "trading_day": lambda d: nse.trading_day(d, cal), "OPEN": cal["open"], "CLOSE": cal["close"],
+            "NYSE_EARLY_CLOSE": {}, "CALENDAR_YEARS": cal["confirmed_years"], "TICKER": nse.SYMBOL,
+            "TZ": "IST", "ZONE": "IST", "CURRENCY": "Rs ", "CAL": cal}
+
+
+def in_rules(user):
+    c = NSE.rules(user)
+    c["blocked"] = [NSE.normalize(b) for b in c.get("blocked") or []]
+    c["pdt_guard"] = False      # a US rule
+    return c
+
+
+def off_tick(order, ref, symbol, cfg):
+    """IN: the reasons for any price on the order that is not on the stock's tick."""
+    out = []
+    price = ref or _f(order.get("limit_price")) or _f(order.get("stop_loss_stop_price"))
+    if not price:
+        return out
+    try:
+        tick = NSE.tick_size(price, symbol, cfg.get("tick_sizes"))
+    except NSE.NseError as e:
+        raise RiskError(str(e))
+    for k in ("limit_price", "stop_price", "take_profit_limit_price", "stop_loss_stop_price",
+              "stop_loss_limit_price"):
+        v = _f(order.get(k))
+        if v and v > 0 and not NSE.on_tick(str(order[k]), tick):
+            out.append("tick: %s %s is not on the %s tick; the exchange would reject it" % (k, order[k], money(tick)))
+    return out
+
+
 # ---------------------------------------------------------------- time (New York, no tz files)
 
 def _nth_sunday(year, month, n):
@@ -167,7 +265,7 @@ def parse_now(text):
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise RiskError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
+        raise RiskError("--now wants a time like \"2026-10-19 10:15\" (%s) or ...Z (UTC)" % ZONE)
     if dt.tzinfo is None:
         return eastern_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
@@ -201,7 +299,7 @@ def hhmm(value, key):
         return None
     m = HHMM.match(str(value).strip())
     if not m:
-        raise RiskError("%s must be a New York time like \"09:45\", got %r" % (key, value))
+        raise RiskError("%s must be a %s time like \"09:45\", got %r" % (key, ZONE, value))
     return datetime.time(int(m.group(1)), int(m.group(2)))
 
 
@@ -219,25 +317,26 @@ def window_check(now_et, c):
     warns = []
     d, t = now_et.date(), now_et.time().replace(second=0, microsecond=0)
     if d.year not in CALENDAR_YEARS:
-        warns.append("the holiday list covers %s only: check nyse.com for %s"
-                     % (" and ".join(map(str, CALENDAR_YEARS)), d.isoformat()))
+        warns.append("the holiday list covers %s only: check %s.com for %s"
+                     % (" and ".join(map(str, CALENDAR_YEARS)), "nseindia" if MARKET == "IN" else "nyse",
+                        d.isoformat()))
     ok, why = trading_day(d)
     stamp = now_et.strftime("%a %Y-%m-%d %H:%M")
     if not ok:
-        return ["window: the market is closed today (%s, %s New York)" % (why, stamp)], warns
+        return ["window: the market is closed today (%s, %s %s)" % (why, stamp, ZONE)], warns
     close = EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE
     if t < OPEN or now_et.time() >= close:
-        return ["window: the market is closed (%s New York; the session is %s to %s)"
-                % (stamp, OPEN.strftime("%H:%M"), close.strftime("%H:%M"))], warns
+        return ["window: the market is closed (%s %s; the session is %s to %s)"
+                % (stamp, ZONE, OPEN.strftime("%H:%M"), close.strftime("%H:%M"))], warns
     if close == EARLY and after is not None:
         after = _shift(after, 3)
         warns.append("early close at 1:00 p.m. today (%s): no new entries after %s"
                      % (NYSE_EARLY_CLOSE[d.isoformat()], after.strftime("%H:%M")))
     if before is not None and t < before:
-        return ["window: no new entries before %s New York (it is %s)" % (before.strftime("%H:%M"),
+        return ["window: no new entries before %s %s (it is %s)" % (before.strftime("%H:%M"), ZONE,
                                                                           t.strftime("%H:%M"))], warns
     if after is not None and t > after:
-        return ["window: no new entries after %s New York (it is %s)" % (after.strftime("%H:%M"),
+        return ["window: no new entries after %s %s (it is %s)" % (after.strftime("%H:%M"), ZONE,
                                                                          t.strftime("%H:%M"))], warns
     return [], warns
 
@@ -283,7 +382,7 @@ def _f(x):
 
 
 def money(x):
-    return "$" + "{:,.2f}".format(float(x)).replace(".00", "")
+    return CURRENCY + "{:,.2f}".format(float(x)).replace(".00", "")
 
 
 def _cent(x):
@@ -375,8 +474,15 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
 
     now          naive UTC (default: the real clock); its New York date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
-    c = dict(DEFAULTS)
-    c.update(cfg or {})
+    if MARKET == "IN":
+        c = in_rules(cfg)
+        try:
+            rates = NSE.cost_rates(c)
+        except NSE.NseError as e:
+            raise RiskError(str(e))
+    else:
+        c, rates = dict(DEFAULTS), None
+        c.update(cfg or {})
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
@@ -403,6 +509,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     if not c.get("paper", True):
         top_warn.append("LIVE account (\"paper\": false): these orders use real money")
     top_warn.extend(win_warns)
+    year_reasons = []
+    if MARKET == "IN":
+        if not NSE.year_confirmed(now_et.year, CAL):
+            year_reasons.append("calendar: the NSE holiday list for %d is not confirmed; complete it in %s and add "
+                                "the year to confirmed_years" % (now_et.year, CAL["path"]))
+        top_warn.append("NSE: a circuit limit can stop an exit from filling, and your broker squares off intraday "
+                        "positions itself near the close")
 
     def fresh(sym):
         if sym not in prices:
@@ -472,6 +585,16 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             warns.append("advanced order (%s): check every leg before you say yes"
                          % (oc or "advanced_instructions"))
 
+        if MARKET == "IN":
+            if notional is not None:
+                reasons.append("format: NSE orders are in whole shares (qty), not a notional amount")
+            elif _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9 and not bracket:
+                reasons.append("format: NSE orders take whole shares only, got qty %r" % qty)
+            if tif != "day":
+                reasons.append("format: an intraday (MIS) order is a day order, got time_in_force %r" % tif)
+        elif plan.get("market") == "IN":
+            reasons.append("asset: this order was sized for NSE; check it with the market set to IN")
+
         # asset
         if sym and OCC.match(sym.replace(" ", "")):
             if not c.get("allow_options"):
@@ -480,8 +603,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             else:
                 warns.append("option order: options can lose 100%% of what you pay")
         elif sym and ("/" in sym or not TICKER.match(sym)):
-            reasons.append("asset: %s does not look like a US stock or ETF ticker; "
-                           "this pack trades stocks and ETFs only" % sym)
+            reasons.append("asset: %s does not look like %s; "
+                           "this pack trades stocks and ETFs only" % (
+                               sym, "an NSE symbol such as RELIANCE.NS" if MARKET == "IN" else "a US stock or ETF ticker"))
 
         # the reference price: what one share costs to get in
         plan_entry = _f(plan.get("entry"))
@@ -526,6 +650,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if kind == "entry" and value is None and q:
             later.append("price: no price for %s to size a %s-share order; add it to "
                          "trader/prices.json (trader-alerts: alerts.py quote %s --write)" % (sym, qty, sym))
+
+        if MARKET == "IN" and sym:
+            reasons.extend(off_tick(o, ref, sym, c))
 
         # blocked list and size
         if sym in blocked:
@@ -595,10 +722,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     risk_ps = risk_c / 100.0
                     shares = q if q is not None else ((value or 0) / ref)
                     max_loss = round(shares * risk_ps, 2)
+                    if rates and long and shares >= 1:
+                        max_loss = NSE.loss_at_stop(ref, stop, int(shares), rates)
                     cap = _f(c.get("max_loss_per_trade_usd"))
                     if cap and max_loss > cap + CENT:
-                        later.append("loss: %s shares x %s risk a share = %s at the stop, over your %s max loss "
-                                     "per trade" % (_num(shares), _p(risk_ps), money(max_loss), money(cap)))
+                        later.append("loss: %s shares x %s risk a share%s = %s at the stop, over your %s max loss "
+                                     "per trade" % (_num(shares), _p(risk_ps), " plus charges" if rates else "",
+                                                    money(max_loss), money(cap)))
                     min_rr = _f(c.get("min_reward_risk"))
                     if target:
                         if (long and target <= ref + CENT) or (not long and target >= ref - CENT):
@@ -606,9 +736,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                          % (_p(target), "above" if long else "below", _p(ref)))
                         else:
                             rr = round(int(round(abs(target - ref) * 100)) / float(risk_c), 2)
+                            if rates and long and shares >= 1:
+                                rr = NSE.net_reward_risk(ref, stop, target, int(shares), rates)
                             if min_rr and rr < min_rr - 1e-9:
-                                later.append("reward:risk: %.2f (target %s, entry %s, stop %s) is under your "
-                                             "minimum %s" % (rr, _p(target), _p(ref), _p(stop), _num(min_rr)))
+                                later.append("reward:risk: %.2f%s (target %s, entry %s, stop %s) is under your "
+                                             "minimum %s" % (rr, " after charges" if rates else "", _p(target),
+                                                             _p(ref), _p(stop), _num(min_rr)))
                     elif min_rr:
                         later.append("reward:risk: no target to measure it against (min_reward_risk %s)"
                                      % _num(min_rr))
@@ -624,6 +757,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
                              "is %d a day" % (len(entries_today), batch_entries, cap_t))
             later.extend(win_reasons)
+            later.extend(year_reasons)
             if c.get("pdt_guard") and pdt_n >= 3:
                 later.append("pdt: %d day trades in the last 5 business days (%s); a 4th trips the "
                              "pattern-day-trader rule your broker applies (\"pdt_guard\": true)"
@@ -731,8 +865,8 @@ def report(res):
         for x in r["warnings"]:
             lines.append("        ~ " + x)
     lines.append("")
-    lines.append("%d passed, %d blocked at %s New York. Cash after the passed orders: %s (%s account)."
-                 % (res["pass"], res["block"], res["now_new_york"], money(res["cash_after"]),
+    lines.append("%d passed, %d blocked at %s %s. Cash after the passed orders: %s (%s account)."
+                 % (res["pass"], res["block"], res["now_new_york"], ZONE, money(res["cash_after"]),
                     "paper" if res["paper"] else "LIVE"))
     if res["block"]:
         lines.append("Blocked orders do not go to the broker. Fix the order or your rules, then check again.")
@@ -773,13 +907,15 @@ def main(argv=None):
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
     ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
-    ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
-    ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
+    ap.add_argument("--now", help="pretend it is this exchange time, e.g. \"2026-10-19 10:15\"")
+    ap.add_argument("--market", choices=["US", "IN"], help='default: "market" in the config, else US')
+    ap.add_argument("--today", help="YYYY-MM-DD (default: today at the exchange)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
     ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
+        use_market(market_of(a.market, a.config))
         now = parse_now(a.now)
         if a.today and not re.match(r"^\d{4}-\d{2}-\d{2}$", a.today):
             raise RiskError("--today wants a date like 2026-10-19")
@@ -793,6 +929,8 @@ def main(argv=None):
         prices, times = load_prices(pdoc)
         state = read_json(a.state, "broker state", required=False)
         res = check(orders, cfg, portfolio, prices, state, a.today, now, times)
+        if MARKET == "IN":
+            res.update(market="IN", currency="INR")
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:
