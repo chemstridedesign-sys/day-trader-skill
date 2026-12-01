@@ -13,6 +13,7 @@ description: >-
   "watch my stop", "watch my trade", "remind me to close by 3:55", "is the
   market open", "when does the market open", "get me a price", or right
   after /trader-exit writes a plan.
+  For Indian NSE stocks ("market": "IN"): the NSE clock and rupee quotes.
 argument-hint: "[ticker] [price]"
 ---
 
@@ -147,6 +148,27 @@ watched; with `add --opening-bell`, the bell rings at 9:30.
 
 It never places, cancels or changes an order, never claims a quote is
 live, and never predicts where a price is going.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+- Clock: 9:15 to 15:30 IST, with the holidays in `nse-calendar.json` (beside this
+  file; a copy in `trader/` wins). 2027 is not complete: fill it in from NSE's
+  circular and add 2027 to `confirmed_years`. Muhurat sessions are not covered.
+- IST is a fixed UTC+05:30 (Asia/Kolkata has no daylight saving).
+- `add --from-plan` sets flat by close at 15:10.
+- Quotes are Yahoo only (Stooq has no NSE source here).
+- When the stop or target alert rings, cancel the other order in Kite.
+- `nse.py` and `nse-calendar.json` here serve every skill in IN mode: keep the
+  `trader-*` folders side by side.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

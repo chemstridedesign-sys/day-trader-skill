@@ -12,6 +12,7 @@ description: >-
   "what is breaking out", "opening range breakouts", "scan for bull flags",
   "oversold stocks", "pre-market scan", "build my watchlist", "what should I
   look at today", or at the start of a trading day before /trader-news.
+  For Indian NSE stocks ("market": "IN"): NSE universe from EQUITY_L.csv with a rupee liquidity filter.
 argument-hint: "[universe | daily | orb] [--at HH:MM]"
 ---
 
@@ -190,6 +191,39 @@ oversold bounce).
 
 It never places, sizes or checks an order, never says which stock to buy,
 never calls data real time, and never promises that a setup works.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scan.py" universe --market IN       # EQUITY_L.csv -> trader/universe.txt
+python3 "${CLAUDE_SKILL_DIR}/scan.py" daily                      # with "market": "IN" in the config
+python3 "${CLAUDE_SKILL_DIR}/scan.py" daily --symbols RELIANCE,TCS,M&M
+python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                        # after 9:35 AM IST
+```
+
+Quote `'M&M'` in a shell.
+
+- **Universe.** NSE's official equity list, series EQ only (BE and BZ cannot be
+  traded intraday). The CSV is cached in `trader/cache/` for a day; if NSE
+  refuses the request, an older copy is used and the output says how old.
+  `--refresh` forces a download. No cache and no download: save the file from
+  nseindia.com there yourself.
+- **Symbols** look like `RELIANCE.NS`, `M&M.NS`, `BAJAJ-AUTO.NS`.
+- **Liquidity.** Price at least `min_price_inr` (50). The daily scan also wants
+  `min_traded_value_inr` (10 crore) of price x volume in the last session.
+  `--min-price`, `--min-value`, `--min-volume` override.
+- **Session** 9:15 to 15:30 IST (pre-open 9:00 to 9:15). Today's daily bar counts
+  from 15:40. New opening-range entries stop at `no_entries_after` (14:45).
+- Surveillance lists (ASM, GSM) and price bands are not checked: look them up.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

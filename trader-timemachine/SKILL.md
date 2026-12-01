@@ -13,6 +13,7 @@ description: >-
   carlo", "backtest this setup", "how often does this hit the target", "is
   this a coin flip", or after /trader-exit writes a plan, before
   /trader-budget.
+  For Indian NSE stocks ("market": "IN"): NSE bars, a replay window that ends at flat-by.
 argument-hint: "[path to plan.json, or TICKER]"
 ---
 
@@ -155,6 +156,28 @@ It never places an order, never sizes a position, never changes the plan,
 and never calls a result a sure thing. It never prints a P&L or a profit.
 It never uses a bar that has not closed yet, and never mixes today's bars
 into the pool.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+- A replay runs from the entry to the flat-by time (`--until`, else the plan's
+  `flat_by`, else 15:10). A past session counts as full when it has every bar
+  from 9:15 to then: 71 bars to 15:10, 72 to 15:15, 75 to 15:30.
+- Why not always 75: F&O stocks end continuous trading at 15:15 for the closing
+  auction, so Yahoo has no 15:20 bar for them. Ending a replay after 15:15
+  leaves them with no full sessions, and the tool says so.
+- History stops and targets are rounded to the tick. Odds and R are before
+  intraday charges, so what you would keep is lower.
+- NSE changes its auction timings from time to time (a change was announced for
+  December 2026). If past sessions stop matching, check the bar times.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

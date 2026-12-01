@@ -4,7 +4,8 @@
 
 Free, MIT, no signup, no API key. The tools are plain Python that read free
 public data: Yahoo Finance charts, Nasdaq Trader's symbol lists, SEC EDGAR
-and the House Clerk.
+and the House Clerk. Indian NSE equities work too, with `"market": "IN"` (see
+below).
 
 One scans thousands of charts for setups. Another tracks breaking news on
 every stock you watch. One watches a setup bar by bar and tells you the moment
@@ -152,6 +153,76 @@ for the 60 days to October 19 2026, the 10:15 AM opening-range scan, Yahoo's
 TSLA headlines that morning, the House Clerk's 2026 index, real PTR text and
 real XBRL facts. They reproduce every number in the example above.
 
+## Indian market (NSE)
+
+The default market is US. Set `"market": "IN"` in `trader/config.json` (or pass
+`--market IN`) for NSE intraday, paper first. Use a separate project folder for
+India, so its `trader/` files do not mix with US ones.
+
+Set `S` to where this repo is, make the folder, and copy the IN example config:
+
+```bash
+S=/path/to/day-trader-skill
+```
+
+```bash
+mkdir -p india/trader && cd india
+```
+
+```bash
+cp $S/trader-budget/config.in.example.json trader/config.json
+```
+
+Then, one step at a time:
+
+```bash
+python3 $S/trader-scanner/scan.py universe
+python3 $S/trader-scanner/scan.py daily
+python3 $S/trader-scanner/scan.py daily --symbols 'RELIANCE,TCS,M&M,INFY'
+python3 $S/trader-scanner/scan.py orb --watchlist trader/watchlist.json
+python3 $S/trader-news/news.py --tickers RELIANCE
+python3 $S/trader-entry/entry.py check RELIANCE --write
+python3 $S/trader-exit/exit.py plan --write
+python3 $S/trader-timemachine/timemachine.py run --write
+python3 $S/trader-budget/size.py --write
+python3 $S/trader-risk/check.py
+python3 $S/trader-broker/ticket.py show
+python3 $S/trader-broker/ticket.py approve --index 1 --reply "yes"
+python3 $S/trader-broker/ticket.py result --index 1 --status placed --filled-qty Q --filled-price P
+python3 $S/trader-alerts/alerts.py add --from-plan
+python3 $S/trader-alerts/alerts.py check
+```
+
+`--now "2026-11-30 10:15"` (IST) replays a recent day through entry, exit, time
+machine, budget, risk and broker; Yahoo keeps about 60 days of 5-minute bars.
+
+| | US (default) | IN |
+| --- | --- | --- |
+| symbols | TSLA, BRK.B | RELIANCE.NS, M&M.NS |
+| universe | Nasdaq Trader | NSE EQUITY_L.csv, series EQ |
+| session | 9:30 to 16:00 New York | 9:15 to 15:30 IST (pre-open 9:00) |
+| flat by | 15:55 | 15:10 |
+| money | dollars | rupees, intraday charges inside the max loss |
+| orders | Alpaca or IBKR, three gates | Kite parameters only, you place them |
+| news | Yahoo RSS, SEC 8-K | Google News RSS, NSE announcements |
+| figures | SEC XBRL | Yahoo (unofficial), NSE announcement links |
+| Pelosi | House Clerk | not available |
+
+**No good free source for IN:** filed financial figures (Yahoo's are unofficial
+and have gaps), a published API for exchange announcements (the website's feed is
+used and can break), legislators' trade reports (none), price bands and
+surveillance lists (not checked), BSE announcements (not read), and the 2027
+holiday list (not published when written; risk blocks 2027 entries until you
+complete it).
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers or
+sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are set
+by the exchange and your broker and can change, and the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders, and session timings change. Most people
+who day trade lose money. Nothing here predicts returns, and nothing here is
+tax advice.
+
 ## Fine print
 
 **Not financial advice.** This is software that reads public data and does
@@ -205,9 +276,9 @@ trader-entry/       SKILL.md, entry.py
 trader-exit/        SKILL.md, exit.py
 trader-timemachine/ SKILL.md, timemachine.py
 trader-risk/        SKILL.md, check.py
-trader-budget/      SKILL.md, size.py, config.example.json, targets.example.json
+trader-budget/      SKILL.md, size.py, config.example.json, config.in.example.json, targets.example.json
 trader-broker/      SKILL.md, ticket.py, claude_desktop_config.example.json
-trader-alerts/      SKILL.md, alerts.py, alerts.example.json
+trader-alerts/      SKILL.md, alerts.py, alerts.example.json, nse.py, nse-calendar.json
 trader-analyst/     SKILL.md, facts.py, metrics.example.json
 trader-pelosi/      SKILL.md, ptr.py
 tests/              unittest suite + offline fixtures

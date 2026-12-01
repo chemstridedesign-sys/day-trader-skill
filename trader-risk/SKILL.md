@@ -15,6 +15,7 @@ description: >-
   an order that passed. Use when the user says "check my order", "is this
   safe", "risk check", "does this break my rules", "can I take this trade",
   "how much have I risked today", or before /trader-broker, always.
+  For Indian NSE stocks ("market": "IN"): NSE checks on top of the same limits.
 argument-hint: "[path to orders.json]"
 ---
 
@@ -159,6 +160,27 @@ it is after the 3:30 entry cutoff: it is an exit.
 It never places an order, never edits an order to make it pass, never
 loosens a limit, never blocks a sell that only gets the user out, and never
 treats a PASS as the user's yes.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+- The `_inr` limits; the daily loss and each max loss include charges.
+- Blocks: a symbol that is not `NAME.NS`, a price off the tick, a part share, an
+  order that is not a day order, anything outside 09:30 to 14:45 IST or on an
+  NSE holiday, and every new entry in a year whose holiday list is not in
+  `confirmed_years` (2027 until you complete it).
+- The calendar is `trader-alerts/nse-calendar.json`; a copy at
+  `trader/nse-calendar.json` wins.
+- The US pattern-day-trader guard is off. An order sized for NSE is blocked if
+  the market is set to US.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

@@ -12,6 +12,7 @@ description: >-
   trade", "how much should I buy", "I have $5,000", "I only want to risk $50
   a trade", "set my rules", "keep 10% in cash", or after /trader-exit writes
   a plan.
+  For Indian NSE stocks ("market": "IN"): rupees, ticks and intraday charges.
 argument-hint: "[budget in dollars]"
 ---
 
@@ -153,6 +154,31 @@ a separate config (`--config`) for a long-term split.
 It never places, approves or schedules an order, never raises a limit on its
 own, never shrinks a stop to fit more shares, and never sizes options,
 margin or short positions.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+Start from `config.in.example.json` in this folder (copy it to
+`trader/config.json`). Money keys end in `_inr`; `_usd` keys are ignored.
+
+- Whole shares; the cash-market lot is 1.
+- The max loss includes charges: `shares x (entry - stop) + charges <=
+  max_loss_per_trade_inr`. reward:risk is after charges, so a 1R target is under
+  1 and `min_reward_risk` 1.0 blocks it.
+- `costs` holds the rates (Zerodha's intraday equity page, read 2026-12-01):
+  brokerage 0.03% capped at Rs 20 an order, STT 0.025% on the sell, NSE
+  transaction 0.00307%, SEBI Rs 10 a crore, stamp 0.003% on the buy, GST 18% on
+  brokerage, transaction and SEBI. Edit them for your broker. Slippage, auto
+  square-off fees and income tax are not included.
+- No leverage is assumed, even where the broker offers intraday margin.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

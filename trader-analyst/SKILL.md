@@ -11,6 +11,7 @@ description: >-
   changed this quarter", "is revenue growing", "check the 10-Q", "compare
   margins", "sum up the call", "does it report this week", or before trading
   a stock around its earnings.
+  For Indian NSE stocks ("market": "IN"): unofficial quarterly figures and NSE announcements.
 argument-hint: "[tickers]"
 ---
 
@@ -115,6 +116,24 @@ so the summary read that 10-Q directly.
   cannot derive.
 - Never calls SEC without the User-Agent, and stays well under 10 requests a
   second.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+SEC does not cover India and there is no good free official feed of filed
+figures. `facts.py TCS` prints Yahoo Finance's quarterly revenue, margins, net
+income and EPS in rupees crore, **unofficial, sometimes with missing quarters**
+(growth is blank when the quarter a year earlier is missing), plus links to the
+company's recent announcements on NSE. Open the results announcement and check
+every number before repeating it. No User-Agent is needed.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

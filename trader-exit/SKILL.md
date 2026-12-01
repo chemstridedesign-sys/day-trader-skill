@@ -12,6 +12,7 @@ description: >-
   "where's my stop", "set my stop and target", "plan the exit", "when do I get
   out", "stop loss", "what's my R", "risk reward", or right after
   /trader-entry triggers, before /trader-timemachine.
+  For Indian NSE stocks ("market": "IN"): tick rounding and an earlier flat-by.
 argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
 ---
 
@@ -119,6 +120,25 @@ sizes it: a $50 max loss per trade buys floor(50 / 5.86) = 8 shares.
 
 It never places an order, never sizes a position, never widens a stop to
 make a plan pass, and never calls a stop a guarantee.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+- The stop rounds down, the target to the nearest NSE tick (0.01 under Rs 250,
+  0.05 to Rs 1,000, 0.10 to Rs 5,000, 0.50 to Rs 10,000, 1.00 to Rs 20,000, then
+  5.00). NSE picks a stock's band from last month's close; near a band edge, set
+  `"tick_sizes": {"SYMBOL.NS": 0.05}`.
+- `flat_by` is 15:10. Brokers square off intraday positions themselves shortly
+  after (Zerodha: 15:12 for F&O stocks, 15:25 for others, read 2026-12-01).
+- reward:risk printed here is before charges; budget and risk use it after.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

@@ -14,10 +14,15 @@ description: >-
   says "place the order", "buy it", "execute", "send it to my broker",
   "close my position", "flatten", "get me out", "connect Alpaca", "set up
   paper trading", or after /trader-risk passes.
+  For Indian NSE stocks ("market": "IN"): a Kite order ticket you place yourself.
 argument-hint: "[order number]"
 ---
 
 # trader-broker
+
+**Check the market first.** With `"market": "IN"` in `trader/config.json`, skip
+the Alpaca and IBKR instructions below and follow "India (NSE)": nothing is ever
+sent, and no order tool is called.
 
 The Order Executor is the only skill in this pack that can lead to a real
 order, so it is the strictest. An order reaches the market only after three
@@ -199,6 +204,45 @@ buttons: Allow once, Deny. Allow once sends it to the paper account. The
 - Never switches `ALPACA_PAPER_TRADE` or `"paper"` to live. The user does that themselves.
 - Never calls `close_all_positions`, `cancel_all_orders`, option or crypto order tools on its own.
 - Never promises a fill price: a market order and a stop fill at whatever the market gives.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+For IN this skill **never sends an order, and Claude never calls any tool that
+places, changes or cancels one** (including a Kite or other broker MCP server).
+Set any such tool to Blocked. The Alpaca and IBKR setup above is US only.
+
+1. `ticket.py show`. Only an order trader-risk passed today (run for NSE) prints
+   Kite Connect parameters: the entry, then the stop (SL-M), then the target
+   (LIMIT), all `MIS` on `NSE`.
+2. Gate 1 is that PASS. Gate 2 is the user's explicit yes for that one order,
+   recorded with `ticket.py approve`. Gate 3 is the user placing it by hand.
+3. **Paper (the default).** Nothing is entered anywhere. Record the simulated
+   fill: `ticket.py result --index 1 --status placed --filled-qty Q --filled-price P`,
+   and later `ticket.py fill` for the exit. Kite itself has no paper account.
+4. **Live** (`"paper": false`, the user's own edit): the user enters the orders
+   in Kite, then records what happened.
+
+**No bracket order.** The stop and the target are separate orders and filling one
+does not cancel the other: cancel the other at once or it can open a short.
+Kite may ask margin for the second sell order, or reject it; placing only the
+stop and watching the target with trader-alerts is the simpler way.
+
+**If you automate this yourself:** Kite order APIs need a registered static IP
+(since 2026-04-01) and follow SEBI's retail algo rules. Keys belong in
+environment variables, never in the chat or a file in the repo; this pack reads
+none. Angel One SmartAPI and Upstox parameters are not built.
+
+**Flatten:** cancel the open stop and target in Kite first, then
+`ticket.py flatten --symbol RELIANCE`, trader-risk, your yes.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

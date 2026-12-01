@@ -11,6 +11,7 @@ description: >-
   Pelosi buying", "track Nancy Pelosi", "Congress trades", "politician stock
   trades", "did any congressman buy X", "alert me when Pelosi files", or
   "run the Pelosi skill".
+  For Indian NSE stocks ("market": "IN"): not available.
 argument-hint: "[member name] [--read]"
 ---
 
@@ -140,6 +141,21 @@ does not click it or automate it. The route:
   trade date.
 - Never places an order, and never copies options trades.
 - Never automates the Senate agreement or any login.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+Not available for IN. India has no equivalent of the STOCK Act's public trade
+reports by legislators. Every command prints that and exits cleanly without
+fetching anything. Do not substitute another source.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 

@@ -12,6 +12,7 @@ description: >-
   TSLA", "has it broken out", "did it break the opening range", "entry
   signal", "time my entry", "check my watchlist", or after /trader-scanner
   and /trader-news, before /trader-exit.
+  For Indian NSE stocks ("market": "IN"): IST session and NSE bars.
 argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m]"
 ---
 
@@ -131,6 +132,23 @@ It never places an order, never sizes a position, never sets the stop (that
 is `/trader-exit`), never moves the level after the fact, and never counts a
 bar that has not closed. It never runs `/trader-broker` from a background
 watch: nobody is there to say yes.
+
+## India (NSE)
+
+Set `"market": "IN"` in `trader/config.json`, or pass `--market IN`. The default is US and everything above is unchanged.
+
+- Session 9:15 to 15:30 IST. The 15-minute opening range is the 9:15, 9:20 and
+  9:25 bars. A full session is about 75 five-minute bars.
+- Entries from `no_entries_before` (09:30) to `no_entries_after` (14:45).
+- F&O stocks stop continuous trading at 15:15 for the closing auction.
+- Symbols: `entry.py check RELIANCE` or `entry.py check 'M&M.NS'`.
+
+**Indian-market risk.** A stock locked at its circuit limit may have no buyers
+or sellers, so a stop can fail to fill at all. Intraday (MIS) margin rules are
+set by the exchange and your broker and can change; the broker can square off
+your position itself, at its price and with a fee. SEBI rules govern trading,
+including retail API and algo orders. Check them with your broker. Nothing here
+predicts returns.
 
 ## Safety
 
