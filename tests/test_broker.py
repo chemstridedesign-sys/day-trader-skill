@@ -66,6 +66,18 @@ class ExplicitYes(unittest.TestCase):
         for r in ("yes 9", "yes 10 TSLA", "yes but stop at 357", "yes, stop 358.32", "yes AAPL", "sure"):
             self.assertFalse(self.yes(r, o, ["TSLA", "AAPL"]), r)
 
+    def test_another_stock_is_refused_even_when_it_is_not_in_the_batch(self):
+        o = tsla()
+        for r in ("yes AAPL", "yes aapl", "Yes, buy Apple", "yes 8 NVDA", "yes TSLAQ", "yes sell it",
+                  "yes and double it", "yes TSLA and AMD"):
+            self.assertFalse(self.yes(r, o, ["TSLA"]), r)
+        for r in ("yes TSLA", "yes tsla please", "yes, buy 8 shares of TSLA", "Yes, go ahead"):
+            self.assertTrue(self.yes(r, o, ["TSLA"]), r)
+        brk = {"symbol": "BRK.B", "side": "buy", "qty": "2", "type": "market", "time_in_force": "day"}
+        self.assertTrue(self.yes("yes BRK.B", brk, ["BRK.B"]))
+        self.assertTrue(self.yes("yes brk-b 2", brk, ["BRK.B"]))
+        self.assertFalse(self.yes("yes BRK.A", brk, ["BRK.B"]))
+
 
 class TicketShape(unittest.TestCase):
     def test_tool_input_is_the_alpaca_call(self):

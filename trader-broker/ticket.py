@@ -62,6 +62,12 @@ YES_WORDS = ("yes", "y")
 BATCH_WORDS = {"all", "every", "everything", "rest", "remaining", "them", "both", "batch", "each"}
 DOUBT_WORDS = {"no", "not", "dont", "don't", "wait", "cancel", "stop", "but", "maybe", "later",
                "hold", "unless", "if"}
+# The only other words a yes may carry, besides the order's own symbol and side. Anything else
+# (another stock's ticker or name, a new instruction) means asking again.
+PLAIN_WORDS = {"yes", "y", "please", "pls", "thanks", "thank", "you", "ok", "okay", "go", "ahead", "do", "it", "this",
+               "that", "the", "order", "trade", "one", "place", "send", "submit", "execute", "confirm", "confirmed",
+               "approve", "approved", "now", "share", "shares", "of", "at", "for", "with", "and", "market", "limit",
+               "target", "take", "profit", "max", "loss", "entry", "paper", "rs", "inr", "usd", "nse", "mis"}
 
 
 class TicketError(Exception):
@@ -453,6 +459,15 @@ def parse_yes(reply, order, batch_symbols=()):
         named = tokens & others
     if named:
         return False, "the reply names %s, but this order is for %s" % (", ".join(sorted(named)), sym)
+    text = rest
+    if sym and MARKET != "IN":      # IN has already taken the symbol out
+        own = r"[.\-]".join(re.escape(part) for part in re.split(r"[.\-]", sym))
+        text = re.sub(r"(?i)(?<![^\W_])%s(?![^\W_])" % own, " ", text)
+    allowed = PLAIN_WORDS | {str(order.get("side", "")).lower()}
+    unknown = [w for w in re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*", text.lower()) if w not in allowed]
+    if unknown:
+        return False, ("the reply says \"%s\", which is not part of a plain yes for this %s order; ask for \"yes\""
+                       % (" ".join(unknown), sym))
     nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", rest)]
     if nums:
         want = amount_numbers(order)

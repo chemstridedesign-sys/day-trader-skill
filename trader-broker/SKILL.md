@@ -148,8 +148,11 @@ that draft orders to Needs approval too.
    per question. Never offer "yes to all".
 3. Run `ticket.py approve --index N --reply "<the user's reply, word for word>"`.
    If it prints "Not recorded", the reply was not an explicit yes for this
-   order (for example "sure", "yes to all", or a yes that names a different
-   stock or amount). Ask again. Never turn a reply into a yes yourself.
+   order (for example "sure", "yes to all", a yes that names a different
+   stock or amount, or one with a word the check does not know: only the
+   order's own symbol and side, matching numbers and a few plain words such as
+   "please" or "go ahead" are accepted). Ask for a plain "yes". Never turn a
+   reply into a yes yourself.
 4. Only after "Recorded your yes", call `place_stock_order` with exactly the
    JSON the ticket printed. Claude's card appears: Allow once or Deny.
 5. Record what happened: `ticket.py result --index N --status placed

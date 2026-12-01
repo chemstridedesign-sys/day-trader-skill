@@ -145,6 +145,9 @@ class InBroker(unittest.TestCase):
         with open("trader/watchlist.json", "w") as fh:
             json.dump({"hits": [{"symbol": "ADANIPORTS.NS"}]}, fh)
         self.assertFalse(self.yes("yes ADANIPORTS"))
+        # a name that is in no batch, watchlist or holding, and a name in another script
+        for reply in ("yes SBIN", "yes infosys", "yes \u091f\u0940\u0938\u0940\u090f\u0938"):
+            self.assertFalse(self.yes(reply), reply)
         for reply in ("sure", "ok", "yes to all", "yes 29", "yes but wait", "yes?"):
             self.assertFalse(self.yes(reply), reply)
 
