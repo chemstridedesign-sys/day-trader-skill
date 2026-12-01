@@ -838,6 +838,8 @@ def orders_from(result, source=""):
         else:
             o["notional"] = _num(p["dollars"])
         o.update({"type": "market", "time_in_force": "day", "why": why})
+        if MARKET == "IN":
+            o["plan"] = {"market": "IN"}
         out.append(o)
     return out
 
@@ -875,7 +877,8 @@ def report(result, orders, source=""):
     for d in r["dropped"]:
         lines.append("Dropped %s: %s" % (d["ticker"], d["reason"]))
     lines.append("")
-    lines.append("Proposed orders (place_stock_order arguments, nothing has been placed):")
+    lines.append("Proposed orders (%s, nothing has been placed):"
+                 % ("for trader-broker's Kite ticket" if MARKET == "IN" else "place_stock_order arguments"))
     for o in orders:
         amount = ("notional \"%s\"" % o["notional"]) if "notional" in o else ("qty \"%s\"" % o["qty"])
         lines.append("  %s %s %s, %s, %s" % (o["side"], o["symbol"], amount, o["type"], o["time_in_force"]))

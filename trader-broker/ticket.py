@@ -815,7 +815,7 @@ def cmd_flatten(a):
     cfg = load_cfg(a.config)
     sym = symbol_of(a.symbol)
     now, today = _clock(a)
-    source = "the broker, get_open_position"
+    source = "your positions in Kite" if MARKET == "IN" else "the broker, get_open_position"
     if a.qty is not None:
         qty = _f(a.qty)
         if qty is None or qty <= 0:
@@ -826,8 +826,9 @@ def cmd_flatten(a):
                   if str(p.get("ticker") or p.get("symbol") or "").upper() == sym)
         source = a.portfolio
         if qty <= 1e-9:
-            raise TicketError("nothing to flatten: no %s shares in %s. Check the broker (get_open_position "
-                              "%s) and pass --qty if you do hold some" % (sym, a.portfolio, sym))
+            raise TicketError("nothing to flatten: no %s shares in %s. Check the broker (%s) "
+                              "and pass --qty if you do hold some"
+                              % (sym, a.portfolio, "your positions in Kite" if MARKET == "IN" else "get_open_position " + sym))
     plan = read_json(a.plan, "plan", required=False) or {}
     flat_by = (plan.get("flat_by") if str(plan.get("symbol", "")).upper() == sym else None) \
         or cfg.get("flat_by") or FLAT_BY
@@ -847,7 +848,8 @@ def cmd_flatten(a):
     print("Wrote it to %s%s." % (a.orders, (" (it replaced %d earlier proposal%s)"
                                              % (replaced, "" if replaced == 1 else "s")) if replaced else ""))
     if a.qty is None:
-        print("The qty comes from %s. Check it against get_open_position %s before you say yes." % (source, sym))
+        print("The qty comes from %s. Check it against %s before you say yes."
+              % (source, "your positions in Kite" if MARKET == "IN" else "get_open_position " + sym))
     if MARKET == "IN":
         print("Next:")
         print("  1. Cancel the open stop-loss and target orders in Kite first, so neither can fill after you are flat.")
