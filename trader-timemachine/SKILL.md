@@ -14,6 +14,11 @@ description: >-
   this a coin flip", or after /trader-exit writes a plan, before
   /trader-budget.
   For Indian NSE stocks ("market": "IN"): NSE bars, a replay window that ends at flat-by.
+  This folder also holds backtest.py: the opening-range breakout tested across
+  many NSE sessions, after real charges and slippage, with an in-sample and
+  out-of-sample split and a random-direction baseline. Use when the user says
+  "backtest this across many days", "does this rule have an edge", or "test
+  this on more than one trade".
 argument-hint: "[path to plan.json, or TICKER]"
 ---
 
@@ -178,6 +183,89 @@ set by the exchange and your broker and can change; the broker can square off
 your position itself, at its price and with a fee. SEBI rules govern trading,
 including retail API and algo orders. Check them with your broker. Nothing here
 predicts returns.
+
+## Backtest (NSE only)
+
+`timemachine.py` replays one plan on one day. `backtest.py`, in this same
+folder, tests one rule across many days, so a strategy can be judged before
+it is ever traded. NSE only: there is no cost model for the US market in
+this repo.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/backtest.py" run --symbols RELIANCE,TCS,INFY
+python3 "${CLAUDE_SKILL_DIR}/backtest.py" run --watchlist trader/watchlist.json --write
+python3 "${CLAUDE_SKILL_DIR}/backtest.py" run --symbols RELIANCE --target-r 2 --stop-rule or_low --json
+```
+
+Other flags: `--or-minutes` (default 15), `--risk-per-trade` (rupees, default
+the config's `max_loss_per_trade_inr`), `--slippage-ticks` (default 1),
+`--split` (the in-sample fraction, default 0.7), `--seed` (default 19),
+`--min-sessions` / `--min-trades` (sample-size warning thresholds),
+`--offline PATH` (a saved chart file or a folder of them, no network),
+`--cache` (default `trader/cache`, where fetched charts are saved and read
+back from).
+
+### What it reads and writes
+
+| file | what |
+| --- | --- |
+| `trader/cache/<SYM>-60d5m.json` | cached Yahoo 5-minute bars, one request a symbol unless `--refresh` |
+| `trader/backtest.json` | with `--write`: the rule, the per-symbol session counts, and the in-sample and out-of-sample trade lists and metrics |
+
+### How it works
+
+1. One trade a session: the opening-range breakout, same rule as the rest of
+   this repo (entry at the first close beyond the opening range, no entry
+   after 14:45, flat by the flat-by time). Every full session in the last
+   60 days of 5-minute bars is used, closing-auction stocks included (the
+   session window shortens to the flat-by time, the same way the time
+   machine handles them).
+2. Fills are not the quoted price. A stop that gaps through fills at the
+   next bar's open; slippage (`--slippage-ticks`) worsens every fill by
+   that many ticks. Position size is the most shares whose loss at the
+   stop, round-trip charges included, fits `--risk-per-trade`. Charges are
+   `nse.costs`: brokerage, STT on the sell leg, exchange and SEBI fees,
+   stamp duty on the buy leg, and GST, the same model the rest of the repo
+   uses.
+3. A baseline trades the same bar, the same stop distance and the same
+   position size, but a coin flip decides long or short instead of the
+   breakout direction. If the real rule does not clearly beat both zero and
+   this baseline, that is not an edge.
+4. Each symbol's sessions are split, oldest first, into in-sample
+   (`--split`, default 70 %) and out-of-sample. Any choice of `--or-minutes`,
+   `--target-r` or `--stop-rule` should be judged on the out-of-sample
+   numbers, since those are sessions it was never tried against.
+5. It warns plainly, rather than guessing past it: when a symbol has fewer
+   than `--min-sessions` full sessions, and when a segment has fewer than
+   `--min-trades` trades. Yahoo's 5-minute bars go back about 60 days, so a
+   handful of symbols can still mean under 30 trades out-of-sample.
+
+### Steps
+
+1. Ask which symbols and which rule (opening-range minutes, stop rule,
+   target R) before running, or use the repo's defaults.
+2. Run `backtest.py run --write`. Report the in-sample and out-of-sample win
+   rate, average win and loss, expectancy a trade in rupees, max drawdown,
+   and the baseline's numbers for the same split, exactly as printed.
+3. Say the verdict line plainly. If there is no edge after charges
+   out-of-sample, say so: a backtest's job here is to say no, not to find a
+   reason to trade.
+4. Say once that this is a backtest on each stock's own recent 60 days, not
+   a prediction, and that earnings, news and halts can do things those days
+   never did.
+5. This step ends here. Paper trading the rule for several weeks, and later
+   a live broker integration, are separate steps the user has to ask for.
+
+### Rules
+
+- One trade a session, long only: this repo does not short without the
+  user's own config and confirmation, so the real rule never does either.
+  Only the baseline, a numerical comparison, trades both directions.
+- Charges, slippage and gap-aware stop fills are never skipped or
+  approximated away to make a rule look better.
+- The in-sample and out-of-sample split is never collapsed into one number:
+  say both, every time.
+- Say the seed, same as the time machine, so any run can be repeated.
 
 ## Safety
 

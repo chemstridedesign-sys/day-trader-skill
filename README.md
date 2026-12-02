@@ -184,6 +184,7 @@ python3 $S/trader-news/news.py --tickers RELIANCE
 python3 $S/trader-entry/entry.py check RELIANCE --write
 python3 $S/trader-exit/exit.py plan --write
 python3 $S/trader-timemachine/timemachine.py run --write
+python3 $S/trader-timemachine/backtest.py run --symbols RELIANCE,TCS,INFY --write  # many sessions, after charges
 python3 $S/trader-budget/size.py --write
 python3 $S/trader-risk/check.py
 python3 $S/trader-broker/ticket.py show
@@ -195,6 +196,11 @@ python3 $S/trader-alerts/alerts.py check
 
 `--now "2026-11-30 10:15"` (IST) replays a recent day through entry, exit, time
 machine, budget, risk and broker; Yahoo keeps about 60 days of 5-minute bars.
+
+`trader-timemachine/backtest.py` tests the same opening-range rule across every
+one of those sessions at once, after charges and slippage, split in-sample and
+out-of-sample, against a random-direction baseline. It is NSE only, and it says
+plainly when there is no edge after costs.
 
 | | US (default) | IN |
 | --- | --- | --- |
@@ -274,7 +280,7 @@ trader-scanner/     SKILL.md, scan.py
 trader-news/        SKILL.md, news.py
 trader-entry/       SKILL.md, entry.py
 trader-exit/        SKILL.md, exit.py
-trader-timemachine/ SKILL.md, timemachine.py
+trader-timemachine/ SKILL.md, timemachine.py, backtest.py (NSE only)
 trader-risk/        SKILL.md, check.py
 trader-budget/      SKILL.md, size.py, config.example.json, config.in.example.json, targets.example.json
 trader-broker/      SKILL.md, ticket.py, claude_desktop_config.example.json
